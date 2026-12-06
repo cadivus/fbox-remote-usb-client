@@ -1,0 +1,38 @@
+# --- Rust / Cargo ---
+/target
+**/target/
+# Keep the workspace lockfile (this is a binary/daemon workspace, not a lib),
+# but ignore per-crate target dirs.
+*.rs.bk
+
+# --- Build / distribution artifacts ---
+/dist
+*.deb
+*.rpm
+*.AppImage
+*.tar.gz
+
+# --- Logs / runtime state (daemon writes these at runtime) ---
+*.log
+*.log.*
+/tmp/fbox-usb-state.json
+/tmp/usbip-*.log
+*.state.json
+
+# --- Secrets: never commit device credentials ---
+.secrets/
+*.env
+.env
+.env.*
+!/.env.example
+
+# --- IDE / editor ---
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# --- Local test scratch ---
+/scratch/
+/tmp/
