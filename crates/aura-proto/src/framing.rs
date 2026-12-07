@@ -55,6 +55,16 @@ pub fn set_config_frame(corr: u16, cfg_index: u8) -> [u8; 9] {
     b[8] = cfg_index;
     b
 }
+pub fn set_interface_frame(corr: u16, interface: u8, alternate: u8) -> [u8; 10] {
+    let mut b = [0u8; 10];
+    b[0..2].copy_from_slice(&10u16.to_le_bytes());
+    b[2..4].copy_from_slice(&op::SET_IFACE.to_le_bytes());
+    b[4..6].copy_from_slice(&corr.to_le_bytes());
+    b[6..8].copy_from_slice(&0u16.to_le_bytes()); // reserved
+    b[8] = interface;
+    b[9] = alternate;
+    b
+}
 pub fn control_frame(
     corr: u16,
     bm: u8,
@@ -194,6 +204,17 @@ mod tests {
         let f = start_frame(7);
         assert_eq!(f.len(), 9);
         assert_eq!(u16::from_le_bytes([f[2], f[3]]), op::START);
+    }
+
+    #[test]
+    fn set_interface_frame_carries_interface_and_alternate() {
+        let f = set_interface_frame(9, 2, 1);
+        assert_eq!(f.len(), 10);
+        assert_eq!(&f[0..2], &10u16.to_le_bytes());
+        assert_eq!(u16::from_le_bytes([f[2], f[3]]), op::SET_IFACE);
+        assert_eq!(u16::from_le_bytes([f[4], f[5]]), 9);
+        assert_eq!(f[8], 2);
+        assert_eq!(f[9], 1);
     }
 
     #[test]
