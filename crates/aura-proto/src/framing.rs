@@ -61,6 +61,7 @@ pub fn control_frame(
     req: u8,
     w_value: u16,
     w_index: u16,
+    w_length: u16,
     out: &[u8],
 ) -> Vec<u8> {
     let total = (17 + out.len()) as u16;
@@ -74,7 +75,7 @@ pub fn control_frame(
     b.push(req);
     b.extend_from_slice(&w_value.to_le_bytes());
     b.extend_from_slice(&w_index.to_le_bytes());
-    b.extend_from_slice(&(out.len() as u16).to_le_bytes());
+    b.extend_from_slice(&w_length.to_le_bytes());
     b.extend_from_slice(out);
     b
 }
@@ -198,7 +199,7 @@ mod tests {
     #[test]
     fn control_frame_header_is_17_bytes() {
         // GET_DESCRIPTOR(device, len 18): bm=0x80, bReq=0x06, wValue=0x0100.
-        let f = control_frame(0x0042, 0x80, 0x06, 0x0100, 0, &[]);
+        let f = control_frame(0x0042, 0x80, 0x06, 0x0100, 0, 18, &[]);
         assert_eq!(f.len(), 17);
         assert_eq!(&f[0..2], &17u16.to_le_bytes());
         assert_eq!(u16::from_le_bytes([f[2], f[3]]), op::CONTROL);
@@ -206,13 +207,13 @@ mod tests {
         assert_eq!(f[9], 0x80); // bm
         assert_eq!(f[10], 0x06);
         assert_eq!(u16::from_le_bytes([f[11], f[12]]), 0x0100); // wValue
-        assert_eq!(u16::from_le_bytes([f[15], f[16]]), 0);
+        assert_eq!(u16::from_le_bytes([f[15], f[16]]), 18);
     }
 
     #[test]
     fn control_frame_data_stage_grows_total() {
         let out = [0xaa, 0xbb, 0xcc];
-        let f = control_frame(1, 0x00, 0x09, 0x0100, 0, &out);
+        let f = control_frame(1, 0x00, 0x09, 0x0100, 0, out.len() as u16, &out);
         assert_eq!(f.len(), 17 + 3);
         assert_eq!(&f[0..2], &((17 + 3) as u16).to_le_bytes());
         assert_eq!(&f[17..], &out);

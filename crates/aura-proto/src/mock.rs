@@ -133,7 +133,7 @@ mod tests {
     fn control_get_descriptor_returns_18_bytes() {
         let mut server = MockBox::new();
         let r = server
-            .roundtrip(&control_frame(1, 0x80, 0x06, 0x0100, 0, &[]))
+            .roundtrip(&control_frame(1, 0x80, 0x06, 0x0100, 0, 18, &[]))
             .expect("ctrl");
         assert_eq!(r.payload.len(), 18);
         assert_eq!(r.payload[0], DEVICE_DESC[0]);
@@ -144,7 +144,7 @@ mod tests {
     fn control_other_returns_empty() {
         let mut server = MockBox::new();
         let r = server
-            .roundtrip(&control_frame(2, 0x00, 0x09, 0x0100, 0, &[]))
+            .roundtrip(&control_frame(2, 0x00, 0x09, 0x0100, 0, 0, &[]))
             .expect("ctrl");
         assert!(r.payload.is_empty());
         assert_eq!(server.control_replies, 1);
