@@ -1,0 +1,15 @@
+[package]
+name = "host-export"
+description = "DeviceAttacher trait + Linux vhci_hcd backend (attach a remote USB device to the local virtual host controller)."
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+rust-version.workspace = true
+
+# Linux target: the sysfs sysfs attach/detach + module load.
+
+[dependencies]
+thiserror = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# sysfs/udev access is added.

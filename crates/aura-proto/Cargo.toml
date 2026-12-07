@@ -1,0 +1,18 @@
+[package]
+name = "aura-proto"
+description = "FRITZ!Box USB-Fernanschluss (AURA) wire protocol: 2066 framing + invariants, HTTP Digest auth, and a mock box. No USB-IP, no auth I/O beyond digest."
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+rust-version.workspace = true
+
+[dependencies]
+# Deliberately dependency-free: hermetic, offline, and statically linkable.
+# MD5 for HTTP Digest auth is implemented in this crate.
+
+[dev-dependencies]
+
+[features]
+# Hardware-in-the-loop tests that talk to a real FRITZ!Box. Off by default so
+# `cargo test` never touches the network.
+hardware = []

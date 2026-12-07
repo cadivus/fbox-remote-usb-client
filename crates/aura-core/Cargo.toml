@@ -1,0 +1,12 @@
+[package]
+name = "aura-core"
+description = "Device/box state machines and the single recovery coordinator."
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+rust-version.workspace = true
+
+[dependencies]
+aura-proto = { path = "../aura-proto" }
+usbip = { path = "../usbip" }
+thiserror = { workspace = true }
