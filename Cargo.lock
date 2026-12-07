@@ -5,11 +5,6 @@ version = 3
 [[package]]
 name = "aura-core"
 version = "0.1.0"
-dependencies = [
- "aura-proto",
- "thiserror",
- "usbip",
-]
 
 [[package]]
 name = "aura-proto"
