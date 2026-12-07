@@ -5,4 +5,7 @@ pub mod bridge;
 pub mod wire;
 
 pub use bridge::UrbBridge;
-pub use wire::{cmd, oc, HeaderBasic, OpCommon, Submit, USBIP_VERSION};
+pub use wire::{
+    cmd, direction, oc, HeaderBasic, OpCommon, RetSubmit, RetUnlink, SubmitCmd, UnlinkCmd,
+    UsbDevice, USBIP_VERSION,
+};
