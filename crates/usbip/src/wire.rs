@@ -371,6 +371,41 @@ impl RetUnlink {
     }
 }
 
+/// `usbip_usb_interface` entry included in a device-list reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UsbInterface {
+    class: u8,
+    subclass: u8,
+    protocol: u8,
+}
+
+impl UsbInterface {
+    pub fn new(class: u8, subclass: u8, protocol: u8) -> Self {
+        Self {
+            class,
+            subclass,
+            protocol,
+        }
+    }
+
+    pub fn class(&self) -> u8 {
+        self.class
+    }
+
+    pub fn subclass(&self) -> u8 {
+        self.subclass
+    }
+
+    pub fn protocol(&self) -> u8 {
+        self.protocol
+    }
+
+    /// Serialize to four bytes: class, subclass, protocol, zero padding.
+    pub fn to_wire(&self) -> [u8; 4] {
+        [self.class, self.subclass, self.protocol, 0]
+    }
+}
+
 /// `usbip_usb_device` export descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbDevice {
@@ -621,6 +656,12 @@ mod tests {
         assert_eq!(&wire[0..4], &(-104i32).to_be_bytes());
         assert_eq!(&wire[4..28], &[0; 24]);
         assert_eq!(RetUnlink::from_wire(wire).status(), -104);
+    }
+
+    #[test]
+    fn usb_interface_has_zero_padding() {
+        let interface = UsbInterface::new(0xff, 0x50, 0x01);
+        assert_eq!(interface.to_wire(), [0xff, 0x50, 0x01, 0]);
     }
 
     #[test]
