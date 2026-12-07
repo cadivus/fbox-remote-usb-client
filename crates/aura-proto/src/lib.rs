@@ -5,6 +5,7 @@ pub mod md5;
 pub mod mock;
 pub mod session;
 pub mod upnp;
+pub mod upnp_client;
 pub const AURA_DATA_PORT: u16 = 2066;
 /// Plain UPnP HTTP control port (default on the box); `49443` for HTTPS.
 pub const UPNP_PORT: u16 = 49000;
