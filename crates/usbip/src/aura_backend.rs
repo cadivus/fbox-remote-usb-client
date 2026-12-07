@@ -106,9 +106,19 @@ impl AuraBackend {
                 format!("AURA claim status 0x{:04x}", claim.status),
             ));
         }
-        upnp.connect_device(handle).map_err(|error| {
+        let connect = upnp.connect_device(handle).map_err(|error| {
             BackendError::new(errno::EIO, format!("UPnP ConnectDevice: {error}"))
         })?;
+        let connect_status = connect
+            .get("NewStatus")
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        if connect_status != 0 {
+            return Err(BackendError::new(
+                errno::EIO,
+                format!("UPnP ConnectDevice status {connect_status}"),
+            ));
+        }
 
         let device_reply = socket.control(0x80, 0x06, 0x0100, 0, 18, config.transfer_timeout);
         let device_descriptor = match device_reply {
