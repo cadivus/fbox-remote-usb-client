@@ -1,15 +1,22 @@
 [package]
 name = "host-export"
-description = "DeviceAttacher trait + Linux vhci_hcd backend (attach a remote USB device to the local virtual host controller)."
-version.workspace = true
-edition.workspace = true
-license = "Apache-2.0"
-rust-version.workspace = true
+version = "0.1.0"
+edition = "2021"
+description = "Linux integration core: vhci attach-store line + PKCE handshake + DeviceAttacher seam."
 
-# Linux target: the sysfs sysfs attach/detach + module load.
+[lib]
+name = "host_export"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fbox-usb-priv"
+path = "src/bin/fbox_usb_priv.rs"
 
 [dependencies]
-thiserror = { workspace = true }
+aura-proto = { path = "../aura-proto" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# sysfs/udev access is added.
+[features]
+default = []
+# `linux` gates the real /sys writes + raw fd passing (requires the vhci
+# module and root; the helper binary enables it).
+linux = []
