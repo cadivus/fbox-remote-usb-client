@@ -13,6 +13,7 @@ name = "aura-usbd"
 path = "src/bin/aura-usbd.rs"
 
 [dependencies]
+aura-core = { path = "../aura-core" }
 aura-proto = { path = "../aura-proto" }
 host-export = { path = "../host-export" }
 libc = "0.2"

@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use aura_core::recovery::{ATTEMPT_BACKOFF_SECS, MAX_TOGGLES};
+use aura_proto::fbox_restart::AuraRestartClient;
+use aura_proto::upnp_client::AuraUpnpClient;
 use host_export::{
     Attachment, Device, DeviceAttacher, DirectVhciAttacher, PrivHelperAttacher, UsbSpeed,
 };
@@ -122,7 +125,7 @@ pub struct LiveService {
 }
 
 struct LiveDevice {
-    backend: Arc<AuraBackend>,
+    backend: Option<Arc<AuraBackend>>,
     attachment: Option<Attachment>,
     info: DeviceInfo,
     server_threads: Vec<JoinHandle<()>>,
@@ -262,6 +265,77 @@ impl LiveService {
         drop(client);
         Ok((attachment, server_thread))
     }
+
+    fn upnp_client(&self) -> AuraUpnpClient {
+        AuraUpnpClient::with_port(
+            self.config.box_address,
+            self.config.upnp_port,
+            self.config.user.clone(),
+            self.config.password.clone(),
+        )
+    }
+
+    fn toggle_aura(&self) -> Result<(), ServiceError> {
+        let client = AuraRestartClient::new(
+            self.config.box_address,
+            self.config.user.clone(),
+            self.config.password.clone(),
+        );
+        client
+            .restart()
+            .map_err(|error| ServiceError::Unavailable(format!("AURA restart failed: {error}")))
+    }
+
+    fn recover_backend(&self) -> Result<Arc<AuraBackend>, ServiceError> {
+        let mut toggles = 0u32;
+        let mut last_error = "recovery did not run".to_string();
+        for attempt in 0..3 {
+            let mut upnp = self.upnp_client();
+            let list = upnp.list_info().map_err(|error| {
+                ServiceError::Unavailable(format!("recovery list info: {error}"))
+            })?;
+            let number = list
+                .get("NewNumber")
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if number == 0 {
+                return Err(ServiceError::Unavailable(
+                    "box reports no devices; physical unplug/replug required".to_string(),
+                ));
+            }
+            let device = upnp
+                .device_by_index(self.config.device_index)
+                .map_err(|error| {
+                    ServiceError::Unavailable(format!("recovery device lookup: {error}"))
+                })?;
+            let status = device
+                .get("NewStatus")
+                .and_then(|value| value.trim().parse::<i32>().ok())
+                .unwrap_or(0);
+            if status != 0 && toggles < MAX_TOGGLES {
+                self.toggle_aura()?;
+                toggles += 1;
+                std::thread::sleep(Duration::from_secs(ATTEMPT_BACKOFF_SECS));
+            }
+
+            match self.open_backend() {
+                Ok(backend) => return Ok(backend),
+                Err(error) => {
+                    last_error = error.to_string();
+                    if last_error.contains("714") && toggles < MAX_TOGGLES {
+                        self.toggle_aura()?;
+                        toggles += 1;
+                    }
+                }
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_secs(ATTEMPT_BACKOFF_SECS));
+            }
+        }
+        Err(ServiceError::Unavailable(format!(
+            "recovery exhausted retries: {last_error}"
+        )))
+    }
 }
 
 impl Drop for LiveService {
@@ -304,11 +378,16 @@ impl DeviceService for LiveService {
             if device.info.state == DeviceState::Attached {
                 return Ok(device.info.clone());
             }
-            let (attachment, server_thread) = self.attach_backend(&device.backend)?;
+            let Some(backend) = device.backend.as_ref() else {
+                return Err(ServiceError::Unavailable(
+                    "device has no live session; run recover first".to_string(),
+                ));
+            };
+            let (attachment, server_thread) = self.attach_backend(backend)?;
             device.attachment = Some(attachment);
             device.info.state = DeviceState::Attached;
             device.info.port = Some(attachment.port);
-            device.info.transferred = device.backend.transferred();
+            device.info.transferred = backend.transferred();
             device.server_threads.push(server_thread);
             return Ok(device.info.clone());
         }
@@ -334,7 +413,7 @@ impl DeviceService for LiveService {
         devices.insert(
             index,
             LiveDevice {
-                backend,
+                backend: Some(backend),
                 attachment: Some(attachment),
                 info,
                 server_threads: vec![server_thread],
@@ -362,7 +441,10 @@ impl DeviceService for LiveService {
         }
         device.info.state = DeviceState::Detached;
         device.info.port = None;
-        device.info.transferred = device.backend.transferred();
+        device.info.transferred = device
+            .backend
+            .as_ref()
+            .is_some_and(|backend| backend.transferred());
         device.server_threads.clear();
         Ok(device.info.clone())
     }
@@ -389,21 +471,57 @@ impl DeviceService for LiveService {
     }
 
     fn recover(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
-        let devices = self
+        let mut devices = self
             .devices
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let device = devices
-            .get(&index)
+            .get_mut(&index)
             .ok_or_else(|| ServiceError::NotFound("device".to_string()))?;
         if device.info.state != DeviceState::Detached && device.info.state != DeviceState::Failed {
             return Err(ServiceError::Invalid(
                 "recover requires detached device".to_string(),
             ));
         }
-        Err(ServiceError::Unavailable(
-            "box AURA restart recovery driver is not configured".to_string(),
-        ))
+        let old_backend = device.backend.take();
+        drop(old_backend);
+        device.attachment = None;
+        device.info.state = DeviceState::Recovering;
+        device.info.port = None;
+        device.server_threads.clear();
+
+        let backend = match self.recover_backend() {
+            Ok(backend) => backend,
+            Err(error) => {
+                device.info.state = DeviceState::Failed;
+                return Err(error);
+            }
+        };
+        let (attachment, server_thread) = match self.attach_backend(&backend) {
+            Ok(result) => result,
+            Err(error) => {
+                device.backend = Some(backend);
+                device.info.state = DeviceState::Detached;
+                return Err(error);
+            }
+        };
+        let exported = backend
+            .device()
+            .map_err(|error| ServiceError::Internal(error.to_string()))?;
+        device.backend = Some(backend);
+        device.attachment = Some(attachment);
+        device.info.state = DeviceState::Attached;
+        device.info.busid = Some(exported.device.busid().to_string());
+        device.info.vid = Some(exported.device.id_vendor());
+        device.info.pid = Some(exported.device.id_product());
+        device.info.speed = Some(exported.device.speed());
+        device.info.port = Some(attachment.port);
+        device.info.transferred = device
+            .backend
+            .as_ref()
+            .is_some_and(|backend| backend.transferred());
+        device.server_threads.push(server_thread);
+        Ok(device.info.clone())
     }
 }
 
