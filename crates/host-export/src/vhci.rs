@@ -1,44 +1,79 @@
 //! Linux vhci_hcd attach/detach sysfs line formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttachLine {
-    pub vid: u16,
-    pub pid: u16,
-    pub bcd_device: u16,
-    pub device_class: u8,
-    pub device_subclass: u8,
-    pub device_protocol: u8,
+pub enum UsbSpeed {
+    Low,
+    Full,
+    High,
+    Wireless,
+    Super,
+    SuperPlus,
 }
 
-impl AttachLine {
-    pub const fn new(
-        vid: u16,
-        pid: u16,
-        bcd_device: u16,
-        device_class: u8,
-        device_subclass: u8,
-        device_protocol: u8,
-    ) -> Self {
-        Self {
-            vid,
-            pid,
-            bcd_device,
-            device_class,
-            device_subclass,
-            device_protocol,
+impl UsbSpeed {
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Low => 1,
+            Self::Full => 2,
+            Self::High => 3,
+            Self::Wireless => 4,
+            Self::Super => 5,
+            Self::SuperPlus => 6,
         }
     }
 
-    /// The exact bytes `vhci_hcd.0/attach` expects.
+    pub fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Low),
+            2 => Some(Self::Full),
+            3 => Some(Self::High),
+            4 => Some(Self::Wireless),
+            5 => Some(Self::Super),
+            6 => Some(Self::SuperPlus),
+            _ => None,
+        }
+    }
+}
+
+/// Exact `vhci_hcd` attach sysfs payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachLine {
+    pub port: u32,
+    pub socket_fd: i32,
+    pub devid: u32,
+    pub speed: u32,
+}
+
+impl AttachLine {
+    pub fn new(port: u32, socket_fd: i32, devid: u32, speed: UsbSpeed) -> Self {
+        Self {
+            port,
+            socket_fd,
+            devid,
+            speed: speed.as_u32(),
+        }
+    }
+
     pub fn to_line(&self) -> String {
         format!(
-            "0x{:04x}:0x{:04x}:0x{:04x}:0x{:02x}:0x{:02x}:0x{:02x}",
-            self.vid,
-            self.pid,
-            self.bcd_device,
-            self.device_class,
-            self.device_subclass,
-            self.device_protocol,
+            "{} {} {} {}",
+            self.port, self.socket_fd, self.devid, self.speed
         )
+    }
+}
+
+/// Exact `vhci_hcd` detach sysfs payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetachLine {
+    pub port: u32,
+}
+
+impl DetachLine {
+    pub fn new(port: u32) -> Self {
+        Self { port }
+    }
+
+    pub fn to_line(&self) -> String {
+        self.port.to_string()
     }
 }
 
@@ -47,24 +82,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attaches_canon_field_tested() {
-        let l = AttachLine::new(0x04a9, 0x1904, 0x0382, 0xff, 0x50, 0x00);
-        assert_eq!(l.to_line(), "0x04a9:0x1904:0x0382:0xff:0x50:0x00");
+    fn attach_line_uses_linux_fd_format() {
+        let line = AttachLine::new(4, 17, 0x0001_0002, UsbSpeed::High);
+        assert_eq!(line.to_line(), "4 17 65538 3");
     }
 
     #[test]
-    fn zero_values_pad_to_width() {
-        // idVendor 0 still prints 4 hex digits; class bytes 2 digits
-        let l = AttachLine::new(0x0001, 0x0002, 0x0003, 0x00, 0x00, 0x00);
-        assert_eq!(l.to_line(), "0x0001:0x0002:0x0003:0x00:0x00:0x00");
+    fn detach_line_contains_only_port() {
+        assert_eq!(DetachLine::new(4).to_line(), "4");
     }
 
     #[test]
-    fn is_6_colons_5_and() {
-        // a valid attach line has 6 fields separated by 5 colons
-        let l = AttachLine::new(0x04a9, 0x1904, 0x0382, 0xff, 0x50, 0x00);
-        let s = l.to_line();
-        assert_eq!(s.matches(':').count(), 5);
-        assert_eq!(s.split(':').count(), 6);
+    fn speed_values_match_linux_usb_speed_enum() {
+        assert_eq!(UsbSpeed::Low.as_u32(), 1);
+        assert_eq!(UsbSpeed::Full.as_u32(), 2);
+        assert_eq!(UsbSpeed::High.as_u32(), 3);
+        assert_eq!(UsbSpeed::Wireless.as_u32(), 4);
+        assert_eq!(UsbSpeed::Super.as_u32(), 5);
+        assert_eq!(UsbSpeed::SuperPlus.as_u32(), 6);
+        assert_eq!(UsbSpeed::from_u32(3), Some(UsbSpeed::High));
+        assert_eq!(UsbSpeed::from_u32(0), None);
+        assert_eq!(UsbSpeed::from_u32(7), None);
     }
 }

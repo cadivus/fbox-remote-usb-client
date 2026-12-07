@@ -1,14 +1,10 @@
 //! Attaches a USB device to the host vhci_hcd device via a privileged helper.
-#![allow(dead_code)]
-
 pub mod attach;
-#[cfg(any(test, feature = "linux"))]
+pub mod helper_protocol;
 pub mod linux_backend;
-pub mod pkce;
 pub mod vhci;
 
-pub use attach::{AttacherError, Device, DeviceAttacher};
-#[cfg(feature = "linux")]
-pub use linux_backend::linux::VhciAttacher;
-pub use pkce::Pkce;
-pub use vhci::AttachLine;
+pub use attach::{AttacherError, Attachment, Device, DeviceAttacher, PrivHelperAttacher};
+pub use helper_protocol::{HelperClient, HelperError, HelperOp, HelperRequest, HelperResponse};
+pub use linux_backend::DirectVhciAttacher;
+pub use vhci::{AttachLine, DetachLine, UsbSpeed};
