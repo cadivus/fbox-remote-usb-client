@@ -193,6 +193,16 @@ pub struct UsbIpServer<B: UrbBackend> {
     busid: String,
 }
 
+impl<T: UrbBackend + ?Sized> UrbBackend for std::sync::Arc<T> {
+    fn device(&self) -> Result<ExportedDevice, BackendError> {
+        (**self).device()
+    }
+
+    fn submit(&self, request: &UrbRequest) -> Result<UrbCompletion, BackendError> {
+        (**self).submit(request)
+    }
+}
+
 impl<B: UrbBackend> UsbIpServer<B> {
     pub fn new(backend: B, busid: impl Into<String>) -> Self {
         Self {

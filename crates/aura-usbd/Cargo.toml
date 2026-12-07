@@ -1,0 +1,21 @@
+[package]
+name = "aura-usbd"
+version = "0.1.0"
+edition = "2021"
+description = "FRITZ!Box AURA daemon and JSON-RPC service."
+
+[lib]
+name = "aura_usbd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aura-usbd"
+path = "src/bin/aura-usbd.rs"
+
+[dependencies]
+aura-proto = { path = "../aura-proto" }
+host-export = { path = "../host-export" }
+libc = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+usbip = { path = "../usbip" }

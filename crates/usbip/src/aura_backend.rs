@@ -1,5 +1,6 @@
 //! Maps USB transfer requests onto the control backend as framed I/O.
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,6 +68,7 @@ pub struct AuraBackend {
     socket: Arc<AuraSocket>,
     exported: ExportedDevice,
     transfer_timeout: Duration,
+    transferred: AtomicBool,
 }
 
 impl AuraBackend {
@@ -176,7 +178,11 @@ impl AuraBackend {
                 interfaces: metadata.interfaces,
             },
             transfer_timeout: config.transfer_timeout,
+            transferred: AtomicBool::new(true),
         })
+    }
+    pub fn transferred(&self) -> bool {
+        self.transferred.load(Ordering::Acquire)
     }
 
     fn submit_control(
@@ -209,6 +215,7 @@ impl AuraBackend {
                 .control(bm, setup_request, w_value, w_index, length, timeout)
         };
         let reply = reply.map_err(|error| transfer_error(error, true))?;
+        self.transferred.store(true, Ordering::Release);
         if !reply.ok() {
             return Err(BackendError::new(
                 map_aura_status(reply.status),
@@ -252,6 +259,7 @@ impl AuraBackend {
                 .socket
                 .bulk_in(request.endpoint as u8, wanted, timeout)
                 .map_err(|error| transfer_error(error, false))?;
+            self.transferred.store(true, Ordering::Release);
             if !reply.ok() {
                 if data.is_empty() {
                     return Err(BackendError::new(
@@ -287,6 +295,7 @@ impl AuraBackend {
                     timeout,
                 )
                 .map_err(|error| transfer_error(error, false))?;
+            self.transferred.store(true, Ordering::Release);
             if !reply.ok() {
                 return Err(BackendError::new(
                     map_aura_status(reply.status),
@@ -498,6 +507,7 @@ mod tests {
             socket: Arc::new(socket),
             exported: test_export(),
             transfer_timeout: Duration::from_secs(3),
+            transferred: AtomicBool::new(false),
         };
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
@@ -553,6 +563,7 @@ mod tests {
             socket: Arc::new(socket),
             exported: test_export(),
             transfer_timeout: Duration::from_secs(3),
+            transferred: AtomicBool::new(false),
         };
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
@@ -584,6 +595,7 @@ mod tests {
             socket: Arc::new(socket),
             exported: test_export(),
             transfer_timeout: Duration::from_millis(20),
+            transferred: AtomicBool::new(false),
         };
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");

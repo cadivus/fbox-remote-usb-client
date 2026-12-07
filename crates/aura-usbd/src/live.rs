@@ -1,0 +1,534 @@
+//! Live service: drive device attachment against the box and vhci_hcd.
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use host_export::{
+    Attachment, Device, DeviceAttacher, DirectVhciAttacher, PrivHelperAttacher, UsbSpeed,
+};
+use usbip::server::UrbBackend;
+use usbip::wire::{oc, OpCommon, UsbDevice};
+use usbip::{AuraBackend, AuraBackendConfig, UsbIpServer};
+
+use crate::service::{DaemonStatus, DeviceInfo, DeviceService, DeviceState, ServiceError};
+
+/// How daemon writes vhci sysfs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachMode {
+    /// Owner-only privileged helper (portable fallback).
+    Helper,
+    /// Direct udev-authorized sysfs write (systemd desktop path).
+    Direct,
+}
+
+/// Daemon configuration. Contains secrets; never derive `Debug` or log it.
+pub struct LiveConfig {
+    pub box_address: SocketAddr,
+    pub upnp_port: u16,
+    pub user: String,
+    pub password: String,
+    pub device_index: usize,
+    pub busid: String,
+    pub busnum: u32,
+    pub devnum: u32,
+    pub speed: UsbSpeed,
+    pub attach_mode: AttachMode,
+}
+
+impl LiveConfig {
+    /// Load configuration from environment. Password is optional so daemon can
+    /// start and expose status; `up` then reports missing credential.
+    pub fn from_env() -> Result<Self, ServiceError> {
+        let host = std::env::var("FBOX_HOST")
+            .map_err(|_| ServiceError::Invalid("FBOX_HOST is required".to_string()))?;
+        let port = env_parse("FBOX_UPNP_PORT", 49000)?;
+        let address = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|error| ServiceError::Invalid(format!("resolve FBOX_HOST: {error}")))?
+            .next()
+            .ok_or_else(|| ServiceError::Invalid("FBOX_HOST resolved to no address".to_string()))?;
+        let user = std::env::var("FBOX_USER")
+            .map_err(|_| ServiceError::Invalid("FBOX_USER is required".to_string()))?;
+        let password = std::env::var("FBOX_PASSWORD").unwrap_or_default();
+        let device_index = env_parse("FBOX_DEVICE_INDEX", 0usize)?;
+        let busid = std::env::var("FBOX_BUSID").unwrap_or_else(|_| "1-1".to_string());
+        let speed = match std::env::var("FBOX_USB_SPEED")
+            .unwrap_or_else(|_| "high".to_string())
+            .as_str()
+        {
+            "low" => UsbSpeed::Low,
+            "full" => UsbSpeed::Full,
+            "high" => UsbSpeed::High,
+            "wireless" => UsbSpeed::Wireless,
+            "super" => UsbSpeed::Super,
+            "super_plus" => UsbSpeed::SuperPlus,
+            value => {
+                return Err(ServiceError::Invalid(format!(
+                    "invalid FBOX_USB_SPEED {value:?}"
+                )))
+            }
+        };
+        let attach_mode = match std::env::var("FBOX_ATTACH_MODE")
+            .unwrap_or_else(|_| "helper".to_string())
+            .as_str()
+        {
+            "helper" => AttachMode::Helper,
+            "direct" => AttachMode::Direct,
+            value => {
+                return Err(ServiceError::Invalid(format!(
+                    "invalid FBOX_ATTACH_MODE {value:?}"
+                )))
+            }
+        };
+        Ok(Self {
+            box_address: address,
+            upnp_port: port,
+            user,
+            password,
+            device_index,
+            busid,
+            busnum: env_parse("FBOX_BUSNUM", 1u32)?,
+            devnum: env_parse("FBOX_DEVNUM", 2u32)?,
+            speed,
+            attach_mode,
+        })
+    }
+}
+
+fn env_parse<T>(name: &str, default: T) -> Result<T, ServiceError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .map_err(|error| ServiceError::Invalid(format!("invalid {name}: {error}"))),
+        Err(_) => Ok(default),
+    }
+}
+
+/// Live device service.
+pub struct LiveService {
+    config: LiveConfig,
+    devices: Mutex<BTreeMap<usize, LiveDevice>>,
+    helper_process: Mutex<Option<Child>>,
+}
+
+struct LiveDevice {
+    backend: Arc<AuraBackend>,
+    attachment: Option<Attachment>,
+    info: DeviceInfo,
+    server_threads: Vec<JoinHandle<()>>,
+}
+
+impl LiveService {
+    pub fn new(config: LiveConfig) -> Self {
+        Self {
+            config,
+            devices: Mutex::new(BTreeMap::new()),
+            helper_process: Mutex::new(None),
+        }
+    }
+
+    fn attacher(&self) -> Result<Box<dyn DeviceAttacher>, ServiceError> {
+        match self.config.attach_mode {
+            AttachMode::Helper => {
+                self.ensure_helper()?;
+                Ok(Box::new(PrivHelperAttacher::new().map_err(|error| {
+                    ServiceError::Unavailable(error.to_string())
+                })?))
+            }
+            AttachMode::Direct => Ok(Box::new(DirectVhciAttacher::new(0))),
+        }
+    }
+
+    fn ensure_helper(&self) -> Result<(), ServiceError> {
+        let socket_path = host_export::attach::helper_socket_path()
+            .map_err(|error| ServiceError::Unavailable(error.to_string()))?;
+        if UnixStream::connect(&socket_path).is_ok() {
+            return Ok(());
+        }
+        let mut command = helper_command(&PathBuf::from(DEFAULT_PRIV_HELPER_PATH), &socket_path);
+        command.stdout(Stdio::null()).stderr(Stdio::inherit());
+        let mut child = command.spawn().map_err(|error| {
+            ServiceError::Unavailable(format!("start privileged helper: {error}"))
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if UnixStream::connect(&socket_path).is_ok() {
+                *self
+                    .helper_process
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(child);
+                return Ok(());
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(ServiceError::Unavailable(format!(
+                    "privileged helper exited before ready: {status}"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        Err(ServiceError::Unavailable(
+            "privileged helper did not create owner socket".to_string(),
+        ))
+    }
+
+    fn open_backend(&self) -> Result<Arc<AuraBackend>, ServiceError> {
+        if self.config.password.is_empty() {
+            return Err(ServiceError::Unavailable(
+                "FBOX_PASSWORD is not configured".to_string(),
+            ));
+        }
+        let mut backend_config = AuraBackendConfig::new(
+            self.config.box_address,
+            self.config.user.clone(),
+            self.config.password.clone(),
+        );
+        backend_config.upnp_port = self.config.upnp_port;
+        backend_config.device_index = self.config.device_index;
+        backend_config.busid = self.config.busid.clone();
+        backend_config.busnum = self.config.busnum;
+        backend_config.devnum = self.config.devnum;
+        backend_config.speed = self.config.speed.as_u32();
+        let backend = AuraBackend::open(&backend_config)
+            .map_err(|error| ServiceError::Unavailable(error.to_string()))?;
+        Ok(Arc::new(backend))
+    }
+
+    fn attach_backend(
+        &self,
+        backend: &Arc<AuraBackend>,
+    ) -> Result<(Attachment, JoinHandle<()>), ServiceError> {
+        let exported = backend
+            .device()
+            .map_err(|error| ServiceError::Internal(error.to_string()))?;
+        let busid = exported.device.busid().to_string();
+        let (mut client, server_stream) =
+            UnixStream::pair().map_err(|error| ServiceError::Internal(error.to_string()))?;
+        let reader = server_stream
+            .try_clone()
+            .map_err(|error| ServiceError::Internal(error.to_string()))?;
+        let server = UsbIpServer::new(Arc::clone(backend), busid.clone());
+        let server_thread = std::thread::spawn(move || {
+            if let Err(error) = server.handle_connection(Box::new(reader), Box::new(server_stream))
+            {
+                eprintln!("aura-usbd: USB/IP server: {error}");
+            }
+        });
+
+        let imported = match import_device(&mut client, &busid) {
+            Ok(device) => device,
+            Err(error) => {
+                drop(client);
+                let _ = server_thread.join();
+                return Err(error);
+            }
+        };
+        let speed = UsbSpeed::from_u32(imported.speed()).ok_or_else(|| {
+            ServiceError::Internal(format!(
+                "USB/IP import returned invalid speed {}",
+                imported.speed()
+            ))
+        })?;
+        let host_device = Device {
+            vid: imported.id_vendor(),
+            pid: imported.id_product(),
+            bcd_device: imported.bcd_device(),
+            device_class: imported.device_class(),
+            device_subclass: imported.device_subclass(),
+            device_protocol: imported.device_protocol(),
+            devid: imported.devid(),
+            speed,
+        };
+        let mut attacher = self.attacher()?;
+        let attachment = match attacher.attach(&client, &host_device) {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                drop(client);
+                let _ = server_thread.join();
+                return Err(ServiceError::Unavailable(error.to_string()));
+            }
+        };
+        // Kernel keeps its own socket reference after attach.
+        drop(client);
+        Ok((attachment, server_thread))
+    }
+}
+
+impl Drop for LiveService {
+    fn drop(&mut self) {
+        let mut process = self
+            .helper_process
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(child) = process.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl DeviceService for LiveService {
+    fn list(&self) -> Result<Vec<DeviceInfo>, ServiceError> {
+        let devices = self
+            .devices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if devices.is_empty() {
+            return Ok(vec![closed_info(self.config.device_index)]);
+        }
+        Ok(devices.values().map(|device| device.info.clone()).collect())
+    }
+
+    fn up(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
+        if index != self.config.device_index {
+            return Err(ServiceError::NotFound(format!(
+                "device index {index}; configured index is {}",
+                self.config.device_index
+            )));
+        }
+        let mut devices = self
+            .devices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(device) = devices.get_mut(&index) {
+            if device.info.state == DeviceState::Attached {
+                return Ok(device.info.clone());
+            }
+            let (attachment, server_thread) = self.attach_backend(&device.backend)?;
+            device.attachment = Some(attachment);
+            device.info.state = DeviceState::Attached;
+            device.info.port = Some(attachment.port);
+            device.info.transferred = device.backend.transferred();
+            device.server_threads.push(server_thread);
+            return Ok(device.info.clone());
+        }
+
+        let backend = self.open_backend()?;
+        let exported = backend
+            .device()
+            .map_err(|error| ServiceError::Internal(error.to_string()))?;
+        let mut info = DeviceInfo {
+            index,
+            state: DeviceState::Connecting,
+            busid: Some(exported.device.busid().to_string()),
+            vid: Some(exported.device.id_vendor()),
+            pid: Some(exported.device.id_product()),
+            port: None,
+            speed: Some(exported.device.speed()),
+            transferred: backend.transferred(),
+        };
+        let (attachment, server_thread) = self.attach_backend(&backend)?;
+        info.state = DeviceState::Attached;
+        info.port = Some(attachment.port);
+        info.transferred = backend.transferred();
+        devices.insert(
+            index,
+            LiveDevice {
+                backend,
+                attachment: Some(attachment),
+                info,
+                server_threads: vec![server_thread],
+            },
+        );
+        Ok(devices.get(&index).expect("inserted device").info.clone())
+    }
+
+    fn down(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
+        let mut devices = self
+            .devices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(device) = devices.get_mut(&index) else {
+            if index == self.config.device_index {
+                return Ok(closed_info(index));
+            }
+            return Err(ServiceError::NotFound("device".to_string()));
+        };
+        if let Some(attachment) = device.attachment.take() {
+            let mut attacher = self.attacher()?;
+            attacher
+                .detach(&attachment)
+                .map_err(|error| ServiceError::Unavailable(error.to_string()))?;
+        }
+        device.info.state = DeviceState::Detached;
+        device.info.port = None;
+        device.info.transferred = device.backend.transferred();
+        device.server_threads.clear();
+        Ok(device.info.clone())
+    }
+
+    fn status(&self) -> Result<DaemonStatus, ServiceError> {
+        Ok(DaemonStatus {
+            healthy: true,
+            devices: self.list()?,
+        })
+    }
+
+    fn info(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
+        let devices = self
+            .devices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(device) = devices.get(&index) {
+            return Ok(device.info.clone());
+        }
+        if index == self.config.device_index {
+            return Ok(closed_info(index));
+        }
+        Err(ServiceError::NotFound("device".to_string()))
+    }
+
+    fn recover(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
+        let devices = self
+            .devices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let device = devices
+            .get(&index)
+            .ok_or_else(|| ServiceError::NotFound("device".to_string()))?;
+        if device.info.state != DeviceState::Detached && device.info.state != DeviceState::Failed {
+            return Err(ServiceError::Invalid(
+                "recover requires detached device".to_string(),
+            ));
+        }
+        Err(ServiceError::Unavailable(
+            "box AURA restart recovery driver is not configured".to_string(),
+        ))
+    }
+}
+
+fn closed_info(index: usize) -> DeviceInfo {
+    DeviceInfo {
+        index,
+        state: DeviceState::Closed,
+        busid: None,
+        vid: None,
+        pid: None,
+        port: None,
+        speed: None,
+        transferred: false,
+    }
+}
+
+fn import_device(stream: &mut UnixStream, busid: &str) -> Result<UsbDevice, ServiceError> {
+    let mut request = OpCommon::new(oc::IMPORT, 0).to_wire().to_vec();
+    let mut encoded_busid = [0u8; 32];
+    let bytes = busid.as_bytes();
+    if bytes.len() >= encoded_busid.len() {
+        return Err(ServiceError::Internal("USB/IP bus id too long".to_string()));
+    }
+    encoded_busid[..bytes.len()].copy_from_slice(bytes);
+    request.extend_from_slice(&encoded_busid);
+    stream
+        .write_all(&request)
+        .map_err(|error| ServiceError::Internal(error.to_string()))?;
+    let mut common = [0u8; 8];
+    stream
+        .read_exact(&mut common)
+        .map_err(|error| ServiceError::Internal(error.to_string()))?;
+    let common = OpCommon::from_wire(common);
+    if common.code() != oc::REP_IMPORT || common.status() != 0 {
+        return Err(ServiceError::Unavailable(format!(
+            "USB/IP import failed with status {}",
+            common.status()
+        )));
+    }
+    let mut device = [0u8; 312];
+    stream
+        .read_exact(&mut device)
+        .map_err(|error| ServiceError::Internal(error.to_string()))?;
+    Ok(UsbDevice::from_wire(device))
+}
+
+/// Default helper executable path used by packaging.
+pub const DEFAULT_PRIV_HELPER_PATH: &str = "/usr/libexec/fbox-usb-priv";
+
+/// Build helper launch command for current user socket.
+pub fn helper_command(helper_path: &PathBuf, socket_path: &PathBuf) -> std::process::Command {
+    let mut command = std::process::Command::new("pkexec");
+    command.arg(helper_path);
+    command.arg("--serve");
+    command.arg("--socket");
+    command.arg(socket_path);
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use usbip::server::{BackendError, ExportedDevice, UrbBackend, UrbCompletion, UrbRequest};
+    use usbip::wire::UsbInterface;
+
+    struct StaticBackend {
+        device: UsbDevice,
+    }
+
+    impl UrbBackend for StaticBackend {
+        fn device(&self) -> Result<ExportedDevice, BackendError> {
+            Ok(ExportedDevice {
+                device: self.device.clone(),
+                interfaces: vec![UsbInterface::new(0xff, 0, 0)],
+            })
+        }
+
+        fn submit(&self, _request: &UrbRequest) -> Result<UrbCompletion, BackendError> {
+            Ok(UrbCompletion::success(Vec::new()))
+        }
+    }
+
+    #[test]
+    fn import_handshake_reads_exported_device() {
+        let device = UsbDevice::new(
+            "/sys/devices/platform/vhci_hcd.0/usb1/1-1",
+            "1-1",
+            1,
+            2,
+            3,
+            0x04a9,
+            0x1904,
+            0x0603,
+            0xff,
+            0,
+            0,
+            1,
+            1,
+            1,
+        )
+        .expect("device");
+        let backend = Arc::new(StaticBackend {
+            device: device.clone(),
+        });
+        let (mut client, server_stream) = UnixStream::pair().expect("socketpair");
+        let reader = server_stream.try_clone().expect("clone");
+        let server = UsbIpServer::new(backend, "1-1");
+        let handle = std::thread::spawn(move || {
+            server.handle_connection(Box::new(reader), Box::new(server_stream))
+        });
+        let imported = import_device(&mut client, "1-1").expect("import");
+        assert_eq!(imported, device);
+        drop(client);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn helper_command_has_fixed_operation_and_socket() {
+        let command = helper_command(
+            &PathBuf::from(DEFAULT_PRIV_HELPER_PATH),
+            &PathBuf::from("/run/user/1000/fbox-usb-priv.sock"),
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[1], "--serve");
+        assert_eq!(args[2], "--socket");
+    }
+}

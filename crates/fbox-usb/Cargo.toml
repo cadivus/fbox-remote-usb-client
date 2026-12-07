@@ -1,0 +1,13 @@
+[package]
+name = "fbox-usb"
+version = "0.1.0"
+edition = "2021"
+description = "Command-line client for aura-usbd JSON-RPC service."
+
+[[bin]]
+name = "fbox-usb"
+path = "src/main.rs"
+
+[dependencies]
+aura-usbd = { path = "../aura-usbd" }
+serde_json = { workspace = true }
