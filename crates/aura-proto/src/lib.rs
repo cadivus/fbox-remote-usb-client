@@ -1,5 +1,6 @@
 //! Control-session types: framing, HTTP and UPnP client, and a mock transport.
 pub mod digest;
+pub mod fbox_restart;
 pub mod framing;
 pub mod md5;
 pub mod mock;
