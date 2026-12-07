@@ -5,6 +5,7 @@ edition = "2021"
 description = "USB/IP wire framing + the URB UNLINK cancel rule (server side)."
 
 [dependencies]
+aura-proto = { path = "../aura-proto" }
 
 [features]
 default = []
