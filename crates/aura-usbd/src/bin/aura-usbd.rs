@@ -40,6 +40,8 @@ fn main() -> std::process::ExitCode {
         }
     };
     let service = Arc::new(LiveService::new(config));
+    service.set_self_ref(Arc::downgrade(&service));
+    let service: Arc<dyn aura_usbd::DeviceService> = service.clone();
     let server = match RpcServer::bind(&socket_path, service) {
         Ok(server) => server,
         Err(error) => {

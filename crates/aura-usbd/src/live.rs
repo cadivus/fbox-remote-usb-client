@@ -5,7 +5,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,8 @@ pub struct LiveService {
     config: LiveConfig,
     devices: Mutex<BTreeMap<usize, LiveDevice>>,
     helper_process: Mutex<Option<Child>>,
+    recovery_lock: Mutex<()>,
+    self_ref: OnceLock<Weak<LiveService>>,
 }
 
 struct LiveDevice {
@@ -137,7 +139,12 @@ impl LiveService {
             config,
             devices: Mutex::new(BTreeMap::new()),
             helper_process: Mutex::new(None),
+            recovery_lock: Mutex::new(()),
+            self_ref: OnceLock::new(),
         }
+    }
+    pub fn set_self_ref(&self, weak: Weak<LiveService>) {
+        let _ = self.self_ref.set(weak);
     }
 
     fn attacher(&self) -> Result<Box<dyn DeviceAttacher>, ServiceError> {
@@ -202,9 +209,57 @@ impl LiveService {
         backend_config.busnum = self.config.busnum;
         backend_config.devnum = self.config.devnum;
         backend_config.speed = self.config.speed.as_u32();
+        let weak = self.self_ref.get().cloned();
+        let device_index = self.config.device_index;
+        backend_config.on_session_lost = Some(Arc::new(move || {
+            if let Some(service) = weak.as_ref().and_then(Weak::upgrade) {
+                service.schedule_session_recovery(device_index);
+            }
+        }));
         let backend = AuraBackend::open(&backend_config)
             .map_err(|error| ServiceError::Unavailable(error.to_string()))?;
         Ok(Arc::new(backend))
+    }
+
+    fn schedule_session_recovery(&self, index: usize) {
+        let Some(service) = self.self_ref.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            // Let failed USB/IP request finish before detaching stale host node.
+            std::thread::sleep(Duration::from_millis(100));
+            service.recover_after_session_loss(index);
+        });
+    }
+
+    fn recover_after_session_loss(&self, index: usize) {
+        let mut devices = self
+            .devices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(device) = devices.get_mut(&index) else {
+            return;
+        };
+        if device.info.state == DeviceState::Recovering || device.info.state == DeviceState::Closed
+        {
+            return;
+        }
+        if let Some(attachment) = device.attachment.take() {
+            match self.attacher().and_then(|mut attacher| {
+                attacher
+                    .detach(&attachment)
+                    .map_err(|error| ServiceError::Unavailable(error.to_string()))
+            }) {
+                Ok(()) => {}
+                Err(error) => eprintln!("aura-usbd: stale host detach failed: {error}"),
+            }
+        }
+        device.info.state = DeviceState::Failed;
+        device.info.port = None;
+        drop(devices);
+        if let Err(error) = self.recover(index) {
+            eprintln!("aura-usbd: automatic recovery failed: {error}");
+        }
     }
 
     fn attach_backend(
@@ -471,6 +526,10 @@ impl DeviceService for LiveService {
     }
 
     fn recover(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
+        let _recovery_guard = self
+            .recovery_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut devices = self
             .devices
             .lock()

@@ -40,7 +40,10 @@ pub struct AuraBackendConfig {
     /// Timeout for one USB transfer.
     pub transfer_timeout: Duration,
     pub claim_timeout: Duration,
+    /// Called once when TCP session closes or fails irrecoverably.
+    pub on_session_lost: Option<SessionLostCallback>,
 }
+pub type SessionLostCallback = Arc<dyn Fn() + Send + Sync>;
 
 impl AuraBackendConfig {
     pub fn new(
@@ -61,6 +64,7 @@ impl AuraBackendConfig {
             speed: 3,
             transfer_timeout: Duration::from_secs(3),
             claim_timeout: Duration::from_secs(1),
+            on_session_lost: None,
         }
     }
 }
@@ -69,6 +73,8 @@ pub struct AuraBackend {
     exported: ExportedDevice,
     transfer_timeout: Duration,
     transferred: AtomicBool,
+    session_lost_notified: AtomicBool,
+    on_session_lost: Option<SessionLostCallback>,
 }
 
 impl AuraBackend {
@@ -189,10 +195,31 @@ impl AuraBackend {
             },
             transfer_timeout: config.transfer_timeout,
             transferred: AtomicBool::new(true),
+            session_lost_notified: AtomicBool::new(false),
+            on_session_lost: config.on_session_lost.clone(),
         })
     }
     pub fn transferred(&self) -> bool {
         self.transferred.load(Ordering::Acquire)
+    }
+
+    fn transfer_error(&self, error: AuraError, control: bool) -> BackendError {
+        if matches!(error, AuraError::Closed | AuraError::Io(_)) {
+            self.notify_session_lost();
+        }
+        transfer_error(error, control)
+    }
+
+    fn notify_session_lost(&self) {
+        if self
+            .session_lost_notified
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if let Some(callback) = &self.on_session_lost {
+                callback();
+            }
+        }
     }
 
     fn submit_control(
@@ -224,7 +251,7 @@ impl AuraBackend {
             self.socket
                 .control(bm, setup_request, w_value, w_index, length, timeout)
         };
-        let reply = reply.map_err(|error| transfer_error(error, true))?;
+        let reply = reply.map_err(|error| self.transfer_error(error, true))?;
         self.transferred.store(true, Ordering::Release);
         if !reply.ok() {
             return Err(BackendError::new(
@@ -237,7 +264,7 @@ impl AuraBackend {
             let reclaimed = self
                 .socket
                 .set_config(configuration, timeout)
-                .map_err(|error| transfer_error(error, true))?;
+                .map_err(|error| self.transfer_error(error, true))?;
             if !reclaimed.ok() {
                 return Err(BackendError::new(
                     map_aura_status(reclaimed.status),
@@ -268,7 +295,7 @@ impl AuraBackend {
             let reply = self
                 .socket
                 .bulk_in(request.endpoint as u8, wanted, timeout)
-                .map_err(|error| transfer_error(error, false))?;
+                .map_err(|error| self.transfer_error(error, false))?;
             self.transferred.store(true, Ordering::Release);
             if !reply.ok() {
                 if data.is_empty() {
@@ -304,7 +331,7 @@ impl AuraBackend {
                     &request.out_data[offset..end],
                     timeout,
                 )
-                .map_err(|error| transfer_error(error, false))?;
+                .map_err(|error| self.transfer_error(error, false))?;
             self.transferred.store(true, Ordering::Release);
             if !reply.ok() {
                 return Err(BackendError::new(
@@ -518,6 +545,8 @@ mod tests {
             exported: test_export(),
             transfer_timeout: Duration::from_secs(3),
             transferred: AtomicBool::new(false),
+            session_lost_notified: AtomicBool::new(false),
+            on_session_lost: None,
         };
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
@@ -574,6 +603,8 @@ mod tests {
             exported: test_export(),
             transfer_timeout: Duration::from_secs(3),
             transferred: AtomicBool::new(false),
+            session_lost_notified: AtomicBool::new(false),
+            on_session_lost: None,
         };
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
@@ -596,6 +627,49 @@ mod tests {
     }
 
     #[test]
+    fn closed_session_notifies_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let client = std::net::TcpStream::connect(address).expect("connect");
+        let socket = AuraSocket::from_stream(client).expect("socket");
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback_notifications = Arc::clone(&notifications);
+        let backend = AuraBackend {
+            socket: Arc::new(socket),
+            exported: test_export(),
+            transfer_timeout: Duration::from_secs(1),
+            transferred: AtomicBool::new(false),
+            session_lost_notified: AtomicBool::new(false),
+            on_session_lost: Some(Arc::new(move || {
+                callback_notifications.fetch_add(1, Ordering::AcqRel);
+            })),
+        };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_frame(&mut stream);
+        });
+        let request = UrbRequest {
+            seqnum: 1,
+            direction: direction::OUT,
+            endpoint: 0,
+            setup: [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+            transfer_length: 0,
+            out_data: Vec::new(),
+            number_of_packets: 0,
+        };
+        assert_eq!(
+            backend.submit(&request).expect_err("closed").errno(),
+            errno::ENODEV
+        );
+        assert_eq!(
+            backend.submit(&request).expect_err("closed").errno(),
+            errno::ENODEV
+        );
+        server.join().expect("server");
+        assert_eq!(notifications.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
     fn bulk_timeout_is_not_session_loss() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("addr");
@@ -606,6 +680,8 @@ mod tests {
             exported: test_export(),
             transfer_timeout: Duration::from_millis(20),
             transferred: AtomicBool::new(false),
+            session_lost_notified: AtomicBool::new(false),
+            on_session_lost: None,
         };
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
