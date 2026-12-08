@@ -330,6 +330,17 @@ impl LiveService {
         )
     }
 
+    fn local_devices(&self) -> Vec<DeviceInfo> {
+        let devices = self
+            .devices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if devices.is_empty() {
+            return vec![closed_info(self.config.device_index)];
+        }
+        devices.values().map(|device| device.info.clone()).collect()
+    }
+
     fn toggle_aura(&self) -> Result<(), ServiceError> {
         let client = AuraRestartClient::new(
             self.config.box_address,
@@ -408,14 +419,47 @@ impl Drop for LiveService {
 
 impl DeviceService for LiveService {
     fn list(&self) -> Result<Vec<DeviceInfo>, ServiceError> {
-        let devices = self
-            .devices
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if devices.is_empty() {
-            return Ok(vec![closed_info(self.config.device_index)]);
+        let mut upnp = self.upnp_client();
+        let list = upnp
+            .list_info()
+            .map_err(|error| ServiceError::Unavailable(format!("AURA list: {error}")))?;
+        let number = list
+            .get("NewNumber")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .ok_or_else(|| {
+                ServiceError::Unavailable("AURA list has no valid NewNumber".to_string())
+            })?;
+        let local = self.local_devices();
+        let mut devices = Vec::with_capacity(number);
+        for index in 0..number {
+            let values = upnp.device_by_index(index).map_err(|error| {
+                ServiceError::Unavailable(format!("AURA device lookup {index}: {error}"))
+            })?;
+            let local_info = local.iter().find(|device| device.index == index);
+            let (box_vid, box_pid) = values
+                .get("NewHardwareId")
+                .map(|value| parse_hardware_id(value))
+                .unwrap_or((None, None));
+            let box_status = values
+                .get("NewStatus")
+                .and_then(|value| value.trim().parse::<u16>().ok());
+            devices.push(DeviceInfo {
+                index,
+                state: local_info
+                    .map(|device| device.state)
+                    .unwrap_or(DeviceState::Closed),
+                busid: local_info.and_then(|device| device.busid.clone()),
+                vid: box_vid.or_else(|| local_info.and_then(|device| device.vid)),
+                pid: box_pid.or_else(|| local_info.and_then(|device| device.pid)),
+                port: local_info.and_then(|device| device.port),
+                speed: local_info.and_then(|device| device.speed),
+                box_status,
+                name: values.get("NewName").cloned(),
+                manufacturer: values.get("NewManufacturer").cloned(),
+                transferred: local_info.is_some_and(|device| device.transferred),
+            });
         }
-        Ok(devices.values().map(|device| device.info.clone()).collect())
+        Ok(devices)
     }
 
     fn up(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
@@ -425,14 +469,69 @@ impl DeviceService for LiveService {
                 self.config.device_index
             )));
         }
+        enum NextAction {
+            Reattach(Arc<AuraBackend>),
+            Recover,
+            Continue,
+        }
+        let next_action = {
+            let devices = self
+                .devices
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match devices.get(&index) {
+                Some(device) if device.info.state == DeviceState::Attached => {
+                    return Ok(device.info.clone());
+                }
+                Some(device) if device.info.state == DeviceState::Detached => {
+                    match device.backend.clone() {
+                        Some(backend) => NextAction::Reattach(backend),
+                        None => NextAction::Recover,
+                    }
+                }
+                Some(device) if device.info.state == DeviceState::Failed => NextAction::Recover,
+                _ => NextAction::Continue,
+            }
+        };
+        match next_action {
+            NextAction::Reattach(backend) => {
+                let configuration = backend
+                    .device()
+                    .map_err(|error| ServiceError::Internal(error.to_string()))?
+                    .device
+                    .configuration_value();
+                if let Err(error) = backend.device_start() {
+                    eprintln!("aura-usbd: device restart failed: {error}");
+                    return self.recover(index);
+                }
+                if let Err(error) = backend.set_configuration(configuration) {
+                    eprintln!("aura-usbd: interface re-claim failed: {error}");
+                    return self.recover(index);
+                }
+                let (attachment, server_thread) = self.attach_backend(&backend)?;
+                let mut devices = self
+                    .devices
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let device = devices
+                    .get_mut(&index)
+                    .ok_or_else(|| ServiceError::NotFound("device".to_string()))?;
+                device.attachment = Some(attachment);
+                device.info.state = DeviceState::Attached;
+                device.info.port = Some(attachment.port);
+                device.info.transferred = backend.transferred();
+                device.server_threads.push(server_thread);
+                return Ok(device.info.clone());
+            }
+            NextAction::Recover => return self.recover(index),
+            NextAction::Continue => {}
+        }
+
         let mut devices = self
             .devices
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(device) = devices.get_mut(&index) {
-            if device.info.state == DeviceState::Attached {
-                return Ok(device.info.clone());
-            }
             let Some(backend) = device.backend.as_ref() else {
                 return Err(ServiceError::Unavailable(
                     "device has no live session; run recover first".to_string(),
@@ -446,8 +545,7 @@ impl DeviceService for LiveService {
             device.server_threads.push(server_thread);
             return Ok(device.info.clone());
         }
-
-        let backend = self.open_backend()?;
+        let backend = self.recover_backend()?;
         let exported = backend
             .device()
             .map_err(|error| ServiceError::Internal(error.to_string()))?;
@@ -459,6 +557,9 @@ impl DeviceService for LiveService {
             pid: Some(exported.device.id_product()),
             port: None,
             speed: Some(exported.device.speed()),
+            box_status: None,
+            name: None,
+            manufacturer: None,
             transferred: backend.transferred(),
         };
         let (attachment, server_thread) = self.attach_backend(&backend)?;
@@ -507,7 +608,7 @@ impl DeviceService for LiveService {
     fn status(&self) -> Result<DaemonStatus, ServiceError> {
         Ok(DaemonStatus {
             healthy: true,
-            devices: self.list()?,
+            devices: self.local_devices(),
         })
     }
 
@@ -530,58 +631,131 @@ impl DeviceService for LiveService {
             .recovery_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let mut devices = self
-            .devices
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let device = devices
-            .get_mut(&index)
-            .ok_or_else(|| ServiceError::NotFound("device".to_string()))?;
-        if device.info.state != DeviceState::Detached && device.info.state != DeviceState::Failed {
-            return Err(ServiceError::Invalid(
-                "recover requires detached device".to_string(),
-            ));
+        if index != self.config.device_index {
+            return Err(ServiceError::NotFound(format!(
+                "device index {index}; configured index is {}",
+                self.config.device_index
+            )));
         }
-        let old_backend = device.backend.take();
-        drop(old_backend);
-        device.attachment = None;
-        device.info.state = DeviceState::Recovering;
-        device.info.port = None;
-        device.server_threads.clear();
+
+        let had_device = {
+            let mut devices = self
+                .devices
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match devices.get_mut(&index) {
+                Some(device) => {
+                    if !matches!(
+                        device.info.state,
+                        DeviceState::Closed | DeviceState::Detached | DeviceState::Failed
+                    ) {
+                        return Err(ServiceError::Invalid(
+                            "recover requires detached device".to_string(),
+                        ));
+                    }
+                    device.backend.take();
+                    device.attachment = None;
+                    device.info.state = DeviceState::Recovering;
+                    device.info.port = None;
+                    device.server_threads.clear();
+                    true
+                }
+                None => false,
+            }
+        };
 
         let backend = match self.recover_backend() {
             Ok(backend) => backend,
             Err(error) => {
-                device.info.state = DeviceState::Failed;
-                return Err(error);
-            }
-        };
-        let (attachment, server_thread) = match self.attach_backend(&backend) {
-            Ok(result) => result,
-            Err(error) => {
-                device.backend = Some(backend);
-                device.info.state = DeviceState::Detached;
+                if had_device {
+                    let mut devices = self
+                        .devices
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if let Some(device) = devices.get_mut(&index) {
+                        device.info.state = DeviceState::Failed;
+                    }
+                }
                 return Err(error);
             }
         };
         let exported = backend
             .device()
             .map_err(|error| ServiceError::Internal(error.to_string()))?;
-        device.backend = Some(backend);
-        device.attachment = Some(attachment);
-        device.info.state = DeviceState::Attached;
-        device.info.busid = Some(exported.device.busid().to_string());
-        device.info.vid = Some(exported.device.id_vendor());
-        device.info.pid = Some(exported.device.id_product());
-        device.info.speed = Some(exported.device.speed());
-        device.info.port = Some(attachment.port);
-        device.info.transferred = device
-            .backend
-            .as_ref()
-            .is_some_and(|backend| backend.transferred());
-        device.server_threads.push(server_thread);
-        Ok(device.info.clone())
+        let (attachment, server_thread) = match self.attach_backend(&backend) {
+            Ok(result) => result,
+            Err(error) => {
+                let mut devices = self
+                    .devices
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let info = DeviceInfo {
+                    index,
+                    state: DeviceState::Detached,
+                    busid: Some(exported.device.busid().to_string()),
+                    vid: Some(exported.device.id_vendor()),
+                    pid: Some(exported.device.id_product()),
+                    port: None,
+                    speed: Some(exported.device.speed()),
+                    box_status: None,
+                    name: None,
+                    manufacturer: None,
+                    transferred: backend.transferred(),
+                };
+                devices.insert(
+                    index,
+                    LiveDevice {
+                        backend: Some(backend),
+                        attachment: None,
+                        info,
+                        server_threads: Vec::new(),
+                    },
+                );
+                return Err(error);
+            }
+        };
+
+        let mut devices = self
+            .devices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let info = DeviceInfo {
+            index,
+            state: DeviceState::Attached,
+            busid: Some(exported.device.busid().to_string()),
+            vid: Some(exported.device.id_vendor()),
+            pid: Some(exported.device.id_product()),
+            port: Some(attachment.port),
+            speed: Some(exported.device.speed()),
+            box_status: None,
+            name: None,
+            manufacturer: None,
+            transferred: backend.transferred(),
+        };
+        devices.insert(
+            index,
+            LiveDevice {
+                backend: Some(backend),
+                attachment: Some(attachment),
+                info: info.clone(),
+                server_threads: vec![server_thread],
+            },
+        );
+        Ok(info)
     }
+}
+
+fn parse_hardware_id(value: &str) -> (Option<u16>, Option<u16>) {
+    let mut fields = value.split(';').map(str::trim);
+    let vid = fields
+        .next()
+        .and_then(|field| field.strip_prefix("0x"))
+        .and_then(|field| u16::from_str_radix(field, 16).ok());
+    let pid = fields
+        .next()
+        .and_then(|field| field.strip_prefix("0x"))
+        .and_then(|field| u16::from_str_radix(field, 16).ok());
+    (vid, pid)
 }
 
 fn closed_info(index: usize) -> DeviceInfo {
@@ -593,6 +767,9 @@ fn closed_info(index: usize) -> DeviceInfo {
         pid: None,
         port: None,
         speed: None,
+        box_status: None,
+        name: None,
+        manufacturer: None,
         transferred: false,
     }
 }
@@ -695,6 +872,15 @@ mod tests {
         assert_eq!(imported, device);
         drop(client);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn box_hardware_id_yields_usb_ids() {
+        assert_eq!(
+            parse_hardware_id("0x04A9;0x1904;0x0603"),
+            (Some(0x04a9), Some(0x1904))
+        );
+        assert_eq!(parse_hardware_id("malformed"), (None, None));
     }
 
     #[test]

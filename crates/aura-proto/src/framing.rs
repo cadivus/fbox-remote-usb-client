@@ -156,17 +156,25 @@ pub fn read_exact(r: &mut impl std::io::Read, buf: &mut [u8]) -> io::Result<()> 
     Ok(())
 }
 pub fn parse_reply(r: &mut impl std::io::Read) -> io::Result<Reply> {
-    let mut hdr = [0u8; 9];
-    read_exact(r, &mut hdr)?;
-    let total = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
-    let opcode = u16::from_le_bytes([hdr[2], hdr[3]]);
-    let corr = u16::from_le_bytes([hdr[4], hdr[5]]);
-    let status = u16::from_le_bytes([hdr[6], hdr[7]]);
-    let payload_len = total.saturating_sub(9);
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        read_exact(r, &mut payload)?;
+    let mut length_bytes = [0u8; 2];
+    read_exact(r, &mut length_bytes)?;
+    let total = u16::from_le_bytes(length_bytes) as usize;
+    if total < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("short AURA reply length {total}"),
+        ));
     }
+    let mut rest = vec![0u8; total - 2];
+    read_exact(r, &mut rest)?;
+    let opcode = u16::from_le_bytes([rest[0], rest[1]]);
+    let corr = u16::from_le_bytes([rest[2], rest[3]]);
+    let status = u16::from_le_bytes([rest[4], rest[5]]);
+    let payload = if total > 9 {
+        rest[7..].to_vec()
+    } else {
+        Vec::new()
+    };
     Ok(Reply {
         opcode,
         corr,
@@ -294,6 +302,16 @@ mod tests {
         let r2 = parse_reply(&mut std::io::Cursor::new(buf2)).expect("parse");
         assert!(r2.usb_failed());
         assert!(!r2.ok());
+    }
+
+    #[test]
+    fn parse_simple_reply_without_endpoint_byte() {
+        let bytes = [0x08, 0x00, 0x03, 0x83, 0x05, 0x00, 0x00, 0x00];
+        let reply = parse_reply(&mut std::io::Cursor::new(bytes)).expect("parse");
+        assert_eq!(reply.opcode, 0x8303);
+        assert_eq!(reply.corr, 5);
+        assert!(reply.ok());
+        assert!(reply.payload.is_empty());
     }
 
     #[test]

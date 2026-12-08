@@ -39,9 +39,9 @@ impl MockBox {
 
         match opcode {
             op::CLAIM => Some(Self::claim_event()),
-            op::START => Some(Self::reply(corr, &[])),
-            op::SET_CONFIG => Some(Self::reply(corr, &[])),
-            op::NOOP => Some(Self::reply(corr, &[])),
+            op::START => Some(Self::simple_reply(corr)),
+            op::SET_CONFIG => Some(Self::simple_reply(corr)),
+            op::NOOP => Some(Self::simple_reply(corr)),
             op::CONTROL => {
                 self.control_replies += 1;
                 let bm = req.get(9).copied().unwrap_or(0);
@@ -66,6 +66,14 @@ impl MockBox {
             op::BULK_OUT => Some(Self::reply(corr, &[])),
             _ => None,
         }
+    }
+    fn simple_reply(corr: u16) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(8);
+        frame.extend_from_slice(&8u16.to_le_bytes());
+        frame.extend_from_slice(&0x8303u16.to_le_bytes());
+        frame.extend_from_slice(&corr.to_le_bytes());
+        frame.extend_from_slice(&0u16.to_le_bytes());
+        frame
     }
 
     /// A generic `ST_OK` reply with `total = 9 + payload.len()`.

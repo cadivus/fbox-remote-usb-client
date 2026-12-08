@@ -80,7 +80,7 @@ impl AuraSocket {
         thread::spawn(move || read_loop(reader_stream, reader_inner));
         Ok(Self { inner })
     }
-    pub fn claim(&self, timeout: Duration) -> Result<Reply, AuraError> {
+    pub fn claim(&self, timeout: Duration) -> Result<Option<Reply>, AuraError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(AuraError::Closed);
         }
@@ -98,10 +98,10 @@ impl AuraSocket {
             return Err(error);
         }
         match receiver.recv_timeout(timeout) {
-            Ok(result) => result,
+            Ok(result) => result.map(Some),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.remove_claim_waiter();
-                Err(AuraError::Timeout { corr: u16::MAX })
+                Ok(None)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.remove_claim_waiter();
@@ -315,7 +315,7 @@ fn read_loop(mut stream: TcpStream, inner: Arc<Inner>) {
             break;
         }
         let total = u16::from_le_bytes(length_bytes) as usize;
-        if total < 9 {
+        if total < 8 {
             fail_inner(
                 &inner,
                 AuraError::Protocol(format!("short frame length {total}")),
@@ -330,7 +330,11 @@ fn read_loop(mut stream: TcpStream, inner: Arc<Inner>) {
             opcode: u16::from_le_bytes([rest[0], rest[1]]),
             corr: u16::from_le_bytes([rest[2], rest[3]]),
             status: u16::from_le_bytes([rest[4], rest[5]]),
-            payload: rest[7..].to_vec(),
+            payload: if total > 9 {
+                rest[7..].to_vec()
+            } else {
+                Vec::new()
+            },
         };
         route_reply(&inner, reply);
     }
@@ -402,6 +406,15 @@ mod tests {
         frame
     }
 
+    fn simple_reply(corr: u16, status: u16) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(8);
+        frame.extend_from_slice(&8u16.to_le_bytes());
+        frame.extend_from_slice(&0x8303u16.to_le_bytes());
+        frame.extend_from_slice(&corr.to_le_bytes());
+        frame.extend_from_slice(&status.to_le_bytes());
+        frame
+    }
+
     fn connect_pair() -> (TcpStream, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("addr");
@@ -424,7 +437,10 @@ mod tests {
         });
 
         let socket = AuraSocket::connect(address, Duration::from_secs(1)).expect("connect");
-        let claim = socket.claim(Duration::from_secs(1)).expect("claim");
+        let claim = socket
+            .claim(Duration::from_secs(1))
+            .expect("claim")
+            .expect("claim event");
         assert!(claim.ok());
         assert!(claim.device_descriptor().is_some());
         drop(socket);
@@ -468,7 +484,10 @@ mod tests {
 
         let socket =
             Arc::new(AuraSocket::connect(address, Duration::from_secs(1)).expect("connect"));
-        socket.claim(Duration::from_secs(1)).expect("claim");
+        socket
+            .claim(Duration::from_secs(1))
+            .expect("claim")
+            .expect("claim event");
 
         let control_socket = Arc::clone(&socket);
         let control = thread::spawn(move || {
@@ -485,6 +504,25 @@ mod tests {
         assert_eq!(control.payload, vec![1, 2, 3, 4]);
         assert_eq!(bulk.payload, vec![9, 8, 7]);
         assert_eq!(socket.pending_count(), 0);
+        drop(socket);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn missing_claim_event_does_not_fail_claim() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            assert_eq!(read_frame(&mut stream), framing::claim_frame());
+            thread::sleep(Duration::from_millis(100));
+        });
+
+        let socket = AuraSocket::connect(address, Duration::from_secs(1)).expect("connect");
+        let claim = socket
+            .claim(Duration::from_millis(20))
+            .expect("claim marker accepted");
+        assert!(claim.is_none());
         drop(socket);
         server.join().expect("server");
     }
@@ -552,7 +590,7 @@ mod tests {
             assert_eq!(u16::from_le_bytes([frame[2], frame[3]]), op::SET_CONFIG);
             assert_eq!(frame[8], 1);
             let corr = u16::from_le_bytes([frame[4], frame[5]]);
-            stream.write_all(&reply(corr, 0, &[])).expect("reply");
+            stream.write_all(&simple_reply(corr, 0)).expect("reply");
         });
 
         let socket = AuraSocket::connect(address, Duration::from_secs(1)).expect("connect");

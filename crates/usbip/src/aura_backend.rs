@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aura_proto::framing::{status as aura_status, MAX_XFER};
+use aura_proto::framing::{status as aura_status, Reply, MAX_XFER};
 use aura_proto::session::{AuraError, AuraSocket};
 use aura_proto::upnp_client::AuraUpnpClient;
 
@@ -106,23 +106,25 @@ impl AuraBackend {
         let claim = socket
             .claim(config.claim_timeout)
             .map_err(|error| BackendError::new(errno::ENODEV, format!("AURA claim: {error}")))?;
-        if !claim.ok() {
-            return Err(BackendError::new(
-                errno::EIO,
-                format!("AURA claim status 0x{:04x}", claim.status),
-            ));
+        if let Some(claim) = claim {
+            if !claim.ok() {
+                return Err(BackendError::new(
+                    errno::EIO,
+                    format!("AURA claim status 0x{:04x}", claim.status),
+                ));
+            }
         }
         let connect = upnp.connect_device(handle).map_err(|error| {
             BackendError::new(errno::EIO, format!("UPnP ConnectDevice: {error}"))
         })?;
-        let connect_status = connect
-            .get("NewStatus")
-            .and_then(|value| value.trim().parse::<i32>().ok())
-            .unwrap_or(0);
-        if connect_status != 0 {
+        if !connect_response_is_success(&connect) {
+            let status = connect
+                .get("NewStatus")
+                .map(String::as_str)
+                .unwrap_or("unknown");
             return Err(BackendError::new(
                 errno::EIO,
-                format!("UPnP ConnectDevice status {connect_status}"),
+                format!("UPnP ConnectDevice status {status}"),
             ));
         }
 
@@ -199,12 +201,42 @@ impl AuraBackend {
             on_session_lost: config.on_session_lost.clone(),
         })
     }
+    pub fn device_start(&self) -> Result<Reply, BackendError> {
+        let reply = self
+            .socket
+            .device_start(self.transfer_timeout)
+            .map_err(|error| self.transfer_error(error, true))?;
+        self.transferred.store(true, Ordering::Release);
+        if !reply.ok() {
+            return Err(BackendError::new(
+                map_aura_status(reply.status),
+                format!("AURA device-start status 0x{:04x}", reply.status),
+            ));
+        }
+        Ok(reply)
+    }
+    pub fn set_configuration(&self, configuration: u8) -> Result<Reply, BackendError> {
+        let reply = self
+            .socket
+            .set_config(configuration, self.transfer_timeout)
+            .map_err(|error| self.transfer_error(error, true))?;
+        self.transferred.store(true, Ordering::Release);
+        if !reply.ok() {
+            return Err(BackendError::new(
+                map_aura_status(reply.status),
+                format!("AURA set-config status 0x{:04x}", reply.status),
+            ));
+        }
+        Ok(reply)
+    }
     pub fn transferred(&self) -> bool {
         self.transferred.load(Ordering::Acquire)
     }
 
     fn transfer_error(&self, error: AuraError, control: bool) -> BackendError {
-        if matches!(error, AuraError::Closed | AuraError::Io(_)) {
+        let session_lost = matches!(error, AuraError::Closed | AuraError::Io(_))
+            || (control && matches!(error, AuraError::Timeout { .. }));
+        if session_lost {
             self.notify_session_lost();
         }
         transfer_error(error, control)
@@ -432,6 +464,12 @@ fn parse_descriptors(
         interfaces,
     })
 }
+fn connect_response_is_success(values: &std::collections::BTreeMap<String, String>) -> bool {
+    match values.get("NewStatus") {
+        None => true,
+        Some(status) => status.trim() == "1",
+    }
+}
 
 fn map_aura_status(status: u16) -> i32 {
     if status == aura_status::OK {
@@ -535,6 +573,15 @@ mod tests {
         frame
     }
 
+    fn simple_reply(corr: u16, status: u16) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(8);
+        frame.extend_from_slice(&8u16.to_le_bytes());
+        frame.extend_from_slice(&(op::START | 0x8000).to_le_bytes());
+        frame.extend_from_slice(&corr.to_le_bytes());
+        frame.extend_from_slice(&status.to_le_bytes());
+        frame
+    }
+
     fn connected_backend() -> (AuraBackend, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("addr");
@@ -562,6 +609,51 @@ mod tests {
             }
         });
         (backend, server)
+    }
+
+    #[test]
+    fn lifecycle_start_and_set_config_use_simple_replies() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let client = std::net::TcpStream::connect(address).expect("connect");
+        let socket = AuraSocket::from_stream(client).expect("socket");
+        let backend = AuraBackend {
+            socket: Arc::new(socket),
+            exported: test_export(),
+            transfer_timeout: Duration::from_secs(1),
+            transferred: AtomicBool::new(false),
+            session_lost_notified: AtomicBool::new(false),
+            on_session_lost: None,
+        };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let start = read_frame(&mut stream);
+            assert_eq!(u16::from_le_bytes([start[2], start[3]]), op::START);
+            let corr = u16::from_le_bytes([start[4], start[5]]);
+            stream
+                .write_all(&simple_reply(corr, 0))
+                .expect("start reply");
+            let config = read_frame(&mut stream);
+            assert_eq!(u16::from_le_bytes([config[2], config[3]]), op::SET_CONFIG);
+            assert_eq!(config[8], 1);
+            let corr = u16::from_le_bytes([config[4], config[5]]);
+            stream
+                .write_all(&simple_reply(corr, 0))
+                .expect("config reply");
+        });
+        backend.device_start().expect("device start");
+        backend.set_configuration(1).expect("set config");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn connect_status_uses_verified_success_semantics() {
+        let mut values = std::collections::BTreeMap::new();
+        assert!(connect_response_is_success(&values));
+        values.insert("NewStatus".to_string(), "1".to_string());
+        assert!(connect_response_is_success(&values));
+        values.insert("NewStatus".to_string(), "0".to_string());
+        assert!(!connect_response_is_success(&values));
     }
 
     #[test]
@@ -667,6 +759,44 @@ mod tests {
         );
         server.join().expect("server");
         assert_eq!(notifications.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn control_timeout_marks_session_lost_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let client = std::net::TcpStream::connect(address).expect("connect");
+        let socket = AuraSocket::from_stream(client).expect("socket");
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback_notifications = Arc::clone(&notifications);
+        let backend = AuraBackend {
+            socket: Arc::new(socket),
+            exported: test_export(),
+            transfer_timeout: Duration::from_millis(20),
+            transferred: AtomicBool::new(false),
+            session_lost_notified: AtomicBool::new(false),
+            on_session_lost: Some(Arc::new(move || {
+                callback_notifications.fetch_add(1, Ordering::AcqRel);
+            })),
+        };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_frame(&mut stream);
+            thread::sleep(Duration::from_millis(100));
+        });
+        let request = UrbRequest {
+            seqnum: 1,
+            direction: direction::IN,
+            endpoint: 0,
+            setup: [0x80, 0x06, 0x01, 0x00, 0x00, 0x00, 0x12, 0x00],
+            transfer_length: 18,
+            out_data: Vec::new(),
+            number_of_packets: 0,
+        };
+        let error = backend.submit(&request).expect_err("control timeout");
+        assert_eq!(error.errno(), errno::ENODEV);
+        assert_eq!(notifications.load(Ordering::Acquire), 1);
+        server.join().expect("server");
     }
 
     #[test]

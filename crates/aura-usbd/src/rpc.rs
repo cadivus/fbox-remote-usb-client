@@ -349,6 +349,9 @@ mod tests {
                     pid: Some(0x1904),
                     port: None,
                     speed: Some(3),
+                    box_status: None,
+                    name: None,
+                    manufacturer: None,
                     transferred: false,
                 }]),
             }

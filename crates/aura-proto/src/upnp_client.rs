@@ -100,12 +100,12 @@ impl AuraUpnpClient {
                 ));
             }
             if response.status != 200 {
-                return Err(AuraUpnpError::Http(response.status));
+                return Err(http_or_soap_error(response.status, &response.body));
             }
             return self.parse_body(&response.body);
         }
         if response.status != 200 {
-            return Err(AuraUpnpError::Http(response.status));
+            return Err(http_or_soap_error(response.status, &response.body));
         }
         self.parse_body(&response.body)
     }
@@ -238,6 +238,13 @@ fn valid_action(action: &str) -> bool {
         && action
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn http_or_soap_error(status: u16, body: &[u8]) -> AuraUpnpError {
+    if let Some((code, description)) = upnp::parse_soap_error(&String::from_utf8_lossy(body)) {
+        return AuraUpnpError::Soap { code, description };
+    }
+    AuraUpnpError::Http(status)
 }
 
 fn make_cnonce() -> String {
@@ -475,6 +482,75 @@ mod tests {
         let mut client = AuraUpnpClient::new(address, "test-user", "test-password");
         let values = client.connect_device(65535).expect("connect");
         assert_eq!(values.get("NewStatus").map(String::as_str), Some("1"));
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn soap_fault_on_http_500_preserves_business_code() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("request");
+            let _ = read_http_request(&mut stream);
+            let response = "<?xml version=\"1.0\"?><s:Envelope><s:Body><s:Fault>\
+<detail><UPnPError><errorCode>714</errorCode><errorDescription>NoSuchEntry</errorDescription>\
+</UPnPError></detail></s:Fault></s:Body></s:Envelope>";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .expect("fault");
+        });
+
+        let mut client = AuraUpnpClient::new(address, "user", "password");
+        let error = client.connect_device(65535).expect_err("fault");
+        assert!(matches!(
+            error,
+            AuraUpnpError::Soap {
+                code: 714,
+                ref description
+            } if description == "NoSuchEntry"
+        ));
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn soap_fault_after_digest_auth_preserves_business_code() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("first request");
+            let _ = read_http_request(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\n\
+                      WWW-Authenticate: Digest realm=\"HTTPS Access\", nonce=\"server-nonce\", qop=\"auth\", algorithm=MD5\r\n\
+                      Content-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .expect("401");
+            let (mut stream, _) = listener.accept().expect("second request");
+            let _ = read_http_request(&mut stream);
+            let response = "<s:Envelope><s:Body><s:Fault><detail><UPnPError>\
+<errorCode>714</errorCode><errorDescription>NoSuchEntry</errorDescription>\
+</UPnPError></detail></s:Fault></s:Body></s:Envelope>";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .expect("fault");
+        });
+
+        let mut client = AuraUpnpClient::new(address, "user", "password");
+        let error = client.connect_device(65535).expect_err("fault");
+        assert!(matches!(error, AuraUpnpError::Soap { code: 714, .. }));
         server.join().expect("server");
     }
 

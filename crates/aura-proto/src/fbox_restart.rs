@@ -71,6 +71,11 @@ impl AuraRestartClient {
             timeout: Duration::from_secs(15),
         }
     }
+    pub fn get_aura_state(&self) -> Result<String, AuraRestartError> {
+        let sid = self.login()?;
+        let response = self.request("GET", "/api/v0/generic/aura", None, Some(sid.as_str()))?;
+        Ok(String::from_utf8_lossy(&response.body).into_owned())
+    }
     pub fn restart(&self) -> Result<(), AuraRestartError> {
         self.restart_with(DEFAULT_DISABLE_WAIT, DEFAULT_ENABLE_WAIT)
     }
