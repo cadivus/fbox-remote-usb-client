@@ -44,7 +44,7 @@ Daemon selects one generic USB device. Defaults match recorded test setup:
 FBOX_DEVICE_INDEX=0
 FBOX_BUSID=1-1
 FBOX_BUSNUM=1
-FBOX_DEVNUM=1
+FBOX_DEVNUM=2
 ```
 
 Override values when box exposes another device. Daemon must not encode vendor-specific behavior.
