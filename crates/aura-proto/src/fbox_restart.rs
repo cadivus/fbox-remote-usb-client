@@ -277,7 +277,7 @@ fn solve_challenge(challenge: &str, password: &str) -> Result<String, AuraRestar
         let mut first = [0u8; 32];
         pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt_1, iterations_1, &mut first);
         let mut second = [0u8; 32];
-        pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt_2, iterations_2, &mut second);
+        pbkdf2_hmac::<Sha256>(&first, &salt_2, iterations_2, &mut second);
         return Ok(format!("{}${}", parts[3], hex_encode(&second)));
     }
 
@@ -426,15 +426,15 @@ mod tests {
     #[test]
     fn legacy_challenge_uses_utf16le_md5() {
         let response = solve_challenge("1234567z", "secret").expect("response");
-        assert!(response.starts_with("1234567z-"));
-        assert_eq!(response.len(), 8 + 1 + 32);
+        assert_eq!(response, "1234567z-14f28e1dc1a19fdb96ca61298745023b");
     }
 
     #[test]
-    fn modern_challenge_is_deterministic() {
-        let first = solve_challenge("2$10$73616c74$10$73616c7432", "secret").expect("first");
-        let second = solve_challenge("2$10$73616c74$10$73616c7432", "secret").expect("second");
-        assert_eq!(first, second);
-        assert!(first.starts_with("73616c7432$"));
+    fn modern_challenge_chains_pbkdf2() {
+        let response = solve_challenge("2$10$73616c74$10$73616c7432", "secret").expect("response");
+        assert_eq!(
+            response,
+            "73616c7432$74bc8b03c4145065cc23ed4ae84e4a3203e5e21107aa8156c2fc4c52f26d0791"
+        );
     }
 }
