@@ -1,11 +1,8 @@
 //! Command-line client for the control RPC.
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use aura_usbd::{default_socket_path, request_object};
-use serde_json::Value;
+use aura_usbd::{default_socket_path, RpcClient};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -106,38 +103,6 @@ fn usage() -> String {
     .to_string()
 }
 
-fn call(socket: &PathBuf, command: Command, index: Option<usize>) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|error| format!("connect {}: {error}", socket.display()))?;
-    let request = request_object(1, command.method(), index);
-    let mut encoded = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
-    encoded.push(b'\n');
-    stream
-        .write_all(&encoded)
-        .map_err(|error| format!("write request: {error}"))?;
-    stream
-        .flush()
-        .map_err(|error| format!("flush request: {error}"))?;
-
-    let mut response = String::new();
-    BufReader::new(stream)
-        .read_line(&mut response)
-        .map_err(|error| format!("read response: {error}"))?;
-    let value: Value = serde_json::from_str(&response)
-        .map_err(|error| format!("invalid JSON-RPC response: {error}"))?;
-    if let Some(error) = value.get("error") {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown RPC error");
-        return Err(message.to_string());
-    }
-    value
-        .get("result")
-        .cloned()
-        .ok_or_else(|| "JSON-RPC response has no result".to_string())
-}
-
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options = match parse_args(&args) {
@@ -147,7 +112,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match call(&options.socket, options.command, options.index) {
+    let client = RpcClient::new(options.socket);
+    match client.call(options.command.method(), options.index) {
         Ok(result) => {
             match serde_json::to_string_pretty(&result) {
                 Ok(encoded) => println!("{encoded}"),

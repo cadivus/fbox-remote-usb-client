@@ -4,5 +4,5 @@ pub mod rpc;
 pub mod service;
 
 pub use live::{AttachMode, LiveConfig, LiveService};
-pub use rpc::{default_socket_path, request_object, RpcServer, ShutdownHandle};
+pub use rpc::{default_socket_path, request_object, RpcClient, RpcServer, ShutdownHandle};
 pub use service::{DaemonStatus, DeviceInfo, DeviceService, DeviceState, ServiceError};

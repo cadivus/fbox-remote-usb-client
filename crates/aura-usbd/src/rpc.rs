@@ -311,6 +311,57 @@ pub fn default_socket_path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".cache/fbox-usb/aura-usbd.sock"))
 }
 
+/// Owner-only JSON-RPC client used by CLI and desktop clients.
+#[derive(Debug, Clone)]
+pub struct RpcClient {
+    socket: PathBuf,
+}
+
+impl RpcClient {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+
+    /// Call one daemon method and return its `result` value.
+    pub fn call(&self, method: &str, index: Option<usize>) -> Result<Value, String> {
+        let mut stream = UnixStream::connect(&self.socket)
+            .map_err(|error| format!("connect {}: {error}", self.socket.display()))?;
+        let request = request_object(1, method, index);
+        let mut encoded = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+        encoded.push(b'\n');
+        stream
+            .write_all(&encoded)
+            .map_err(|error| format!("write request: {error}"))?;
+        stream
+            .flush()
+            .map_err(|error| format!("flush request: {error}"))?;
+
+        let mut response = String::new();
+        BufReader::new(stream)
+            .read_line(&mut response)
+            .map_err(|error| format!("read response: {error}"))?;
+        let value: Value = serde_json::from_str(&response)
+            .map_err(|error| format!("invalid JSON-RPC response: {error}"))?;
+        if let Some(error) = value.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown RPC error");
+            return Err(message.to_string());
+        }
+        value
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "JSON-RPC response has no result".to_string())
+    }
+}
+
 /// Build one request object for clients and tests.
 pub fn request_object(id: u64, method: &str, index: Option<usize>) -> Value {
     match index {
@@ -460,16 +511,9 @@ mod tests {
         let shutdown = server.shutdown_handle();
         let handle = thread::spawn(move || server.run());
 
-        let mut stream = UnixStream::connect(&path).expect("connect");
-        stream
-            .write_all(format!("{}\n", request_object(4, "list", None)).as_bytes())
-            .expect("request");
-        let mut response = String::new();
-        BufReader::new(stream)
-            .read_line(&mut response)
-            .expect("response");
-        let value: Value = serde_json::from_str(&response).expect("json");
-        assert_eq!(value["result"][0]["busid"], json!("1-1"));
+        let client = RpcClient::new(&path);
+        let value = client.call("list", None).expect("list");
+        assert_eq!(value[0]["busid"], json!("1-1"));
 
         let metadata = fs::symlink_metadata(&path).expect("metadata");
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);

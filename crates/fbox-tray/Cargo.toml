@@ -1,0 +1,21 @@
+[package]
+name = "fbox-tray"
+version = "0.1.0"
+edition = "2021"
+description = "Linux system tray client for FRITZ!Box AURA USB daemon."
+license = "Apache-2.0"
+rust-version = "1.75"
+
+[[bin]]
+name = "fbox-tray"
+path = "src/main.rs"
+
+[dependencies]
+aura-usbd = { path = "../aura-usbd" }
+crossbeam-channel = "0.5"
+eframe = { version = "0.27.2", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+serde_json = { workspace = true }
+tray-icon = { version = "0.14.0", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"

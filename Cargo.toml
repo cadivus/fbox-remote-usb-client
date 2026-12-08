@@ -7,6 +7,7 @@ members = [
     "crates/host-export",
     "crates/aura-usbd",
     "crates/fbox-usb",
+  "crates/fbox-tray",
 ]
 
 [workspace.package]
