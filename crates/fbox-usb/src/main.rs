@@ -54,6 +54,9 @@ struct Options {
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        return Err(usage());
+    }
     let Some(command_name) = args.first() else {
         return Err(usage());
     };
@@ -90,7 +93,17 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 }
 
 fn usage() -> String {
-    "usage: fbox-usb <list|up|down|status|info|recover> [--index N] [--socket PATH]".to_string()
+    concat!(
+        "usage: fbox-usb <list|up|down|status|info|recover> [--index N] [--socket PATH]\n",
+        "commands:\n",
+        "  list      list known USB devices\n",
+        "  up        claim, export, and attach device\n",
+        "  down      detach device and close session\n",
+        "  status    show daemon/device state\n",
+        "  info      show device identity and attachment details\n",
+        "  recover   recover leaked box claim and reattach device\n",
+    )
+    .to_string()
 }
 
 fn call(socket: &PathBuf, command: Command, index: Option<usize>) -> Result<Value, String> {
@@ -174,5 +187,11 @@ mod tests {
     #[test]
     fn rejects_unknown_command() {
         assert!(parse_args(&["bogus".to_string()]).is_err());
+    }
+
+    #[test]
+    fn help_is_accepted_and_lists_commands() {
+        let error = parse_args(&["--help".to_string()]).expect_err("help");
+        assert!(error.contains("recover"));
     }
 }
