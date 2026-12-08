@@ -98,7 +98,7 @@ fn usage() -> String {
         "commands:\n",
         "  list      list known USB devices\n",
         "  up        claim, export, and attach device\n",
-        "  down      detach device and close session\n",
+        "  down      detach device while retaining AURA session\n",
         "  status    show daemon/device state\n",
         "  info      show device identity and attachment details\n",
         "  recover   recover leaked box claim and reattach device\n",
