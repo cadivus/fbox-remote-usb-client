@@ -1,0 +1,16 @@
+[Unit]
+Description=FBox Remote USB client daemon
+Documentation=https://github.com/your-org/fbox-usb
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/fbox-usb/aura-usbd.env
+ExecStart=/usr/bin/aura-usbd
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+
+[Install]
+WantedBy=default.target

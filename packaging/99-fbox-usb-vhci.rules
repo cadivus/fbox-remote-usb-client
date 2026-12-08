@@ -1,0 +1,6 @@
+# Grant members of plugdev write access to vhci_hcd attach/detach attributes.
+# This enables FBOX_ATTACH_MODE=direct without granting broader privileges.
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="vhci_hcd.*", RUN+="/usr/bin/chgrp plugdev /sys/devices/platform/%k/attach"
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="vhci_hcd.*", RUN+="/usr/bin/chmod 0660 /sys/devices/platform/%k/attach"
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="vhci_hcd.*", RUN+="/usr/bin/chgrp plugdev /sys/devices/platform/%k/detach"
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="vhci_hcd.*", RUN+="/usr/bin/chmod 0660 /sys/devices/platform/%k/detach"
