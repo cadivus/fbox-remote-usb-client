@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FBox Remote USB
+Comment=Attach FBox Remote USB devices to this Linux host
+Exec=fbox-tray
+Icon=network-workgroup
+Terminal=false
+Categories=Network;

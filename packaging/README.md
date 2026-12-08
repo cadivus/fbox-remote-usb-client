@@ -10,10 +10,31 @@ Installer builds release binaries and installs:
 
 - `/usr/bin/aura-usbd` — per-user daemon
 - `/usr/bin/fbox-usb` — CLI
+- `/usr/bin/fbox-tray` — Linux system tray and diagnostics window
 - `/usr/libexec/fbox-usb-priv` — fixed-operation privileged helper
 - `/usr/lib/systemd/user/aura-usbd.service` — user service
+- `/usr/lib/systemd/user/fbox-tray.service` — optional tray user service
 - `/usr/lib/modules-load.d/vhci-hcd.conf` — loads Linux virtual host controller
 - `/usr/lib/udev/rules.d/99-fbox-usb-vhci.rules` — grants `plugdev` access to `attach`/`detach`
+
+## Native packages
+
+Build prerequisites: Rust 1.75+, musl target, `dpkg-deb` for Debian, and
+`rpmbuild` for RPM. GTK 3 development headers are needed for tray.
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+./packaging/build-deb.sh
+./packaging/build-rpm.sh
+```
+
+Outputs land under ignored `dist/`:
+
+- `fbox-usb_0.1.0_amd64.deb`
+- `fbox-usb-0.1.0-1.x86_64.rpm`
+
+Daemon, CLI, and privileged helper are static musl PIE binaries. Tray stays
+glibc-linked and uses system GTK/AppIndicator libraries.
 
 ## Configure
 
@@ -29,6 +50,15 @@ Set `FBOX_PASSWORD` in env file. Never place password in command line or committ
 systemctl --user daemon-reload
 systemctl --user enable --now aura-usbd.service
 ```
+
+Start tray after daemon (optional):
+
+```sh
+systemctl --user enable --now fbox-tray.service
+```
+
+Tray build needs GTK 3 and X11/Wayland development headers. Packaged binary
+uses system GTK/AppIndicator libraries and never owns AURA session directly.
 
 ## Privilege modes
 

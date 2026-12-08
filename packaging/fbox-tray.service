@@ -1,0 +1,14 @@
+[Unit]
+Description=FBox Remote USB Client system tray
+Documentation=https://github.com/your-org/fbox-usb
+After=network-online.target aura-usbd.service
+Wants=network-online.target aura-usbd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/fbox-tray
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

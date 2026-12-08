@@ -183,7 +183,8 @@ pub fn send_request(
             }
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(FD_SIZE) as usize;
+            // glibc exposes cmsg_len as usize; musl exposes it as u32.
+            (*header).cmsg_len = libc::CMSG_LEN(FD_SIZE) as _;
             std::ptr::copy_nonoverlapping(
                 &fd as *const RawFd as *const u8,
                 libc::CMSG_DATA(header),
@@ -263,8 +264,9 @@ pub fn receive_request(stream: &mut UnixStream) -> Result<HelperRequest, HelperE
             if (*header_ptr).cmsg_level == libc::SOL_SOCKET
                 && (*header_ptr).cmsg_type == libc::SCM_RIGHTS
             {
-                let base_len = libc::CMSG_LEN(0) as usize;
-                let data_len = (*header_ptr).cmsg_len.saturating_sub(base_len);
+                let base_len = libc::CMSG_LEN(0) as _;
+                // Normalize libc's platform-specific cmsg_len width to usize.
+                let data_len = ((*header_ptr).cmsg_len.saturating_sub(base_len)) as usize;
                 if data_len >= std::mem::size_of::<RawFd>() {
                     let mut fd: RawFd = -1;
                     std::ptr::copy_nonoverlapping(
