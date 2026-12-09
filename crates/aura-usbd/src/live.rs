@@ -32,10 +32,8 @@ pub enum AttachMode {
     /// Direct udev-authorized sysfs write (systemd desktop path).
     Direct,
 }
-
-/// Daemon configuration. Contains secrets; never derive `Debug` or log it.
 pub struct LiveConfig {
-    pub box_address: SocketAddr,
+    pub box_address: Option<SocketAddr>,
     pub upnp_port: u16,
     pub device_index: usize,
     pub busid: String,
@@ -50,14 +48,19 @@ impl LiveConfig {
     /// through the credential manager (owner-only file or `FBOX_USER`);
     /// when unset the daemon starts and reports "not logged in".
     pub fn from_env() -> Result<Self, ServiceError> {
-        let host = std::env::var("FBOX_HOST")
-            .map_err(|_| ServiceError::Invalid("FBOX_HOST is required".to_string()))?;
         let port = env_parse("FBOX_UPNP_PORT", 49000)?;
-        let address = (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|error| ServiceError::Invalid(format!("resolve FBOX_HOST: {error}")))?
-            .next()
-            .ok_or_else(|| ServiceError::Invalid("FBOX_HOST resolved to no address".to_string()))?;
+        let address = match std::env::var("FBOX_HOST") {
+            Ok(host) => Some(
+                (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map_err(|error| ServiceError::Invalid(format!("resolve FBOX_HOST: {error}")))?
+                    .next()
+                    .ok_or_else(|| {
+                        ServiceError::Invalid("FBOX_HOST resolved to no address".to_string())
+                    })?,
+            ),
+            Err(_) => None,
+        };
         let device_index = env_parse("FBOX_DEVICE_INDEX", 0usize)?;
         let busid = std::env::var("FBOX_BUSID").unwrap_or_else(|_| "1-1".to_string());
         let speed = match std::env::var("FBOX_USB_SPEED")
@@ -213,10 +216,16 @@ impl LiveService {
             "privileged helper did not create owner socket".to_string(),
         ))
     }
+    fn require_box_address(&self) -> Result<SocketAddr, ServiceError> {
+        self.config
+            .box_address
+            .ok_or_else(|| ServiceError::Invalid("FBOX_HOST is required".to_string()))
+    }
 
     fn open_backend(&self) -> Result<Arc<AuraBackend>, ServiceError> {
+        let box_address = self.require_box_address()?;
         let (user, password) = self.credentials()?;
-        let mut backend_config = AuraBackendConfig::new(self.config.box_address, user, password);
+        let mut backend_config = AuraBackendConfig::new(box_address, user, password);
         backend_config.upnp_port = self.config.upnp_port;
         backend_config.device_index = self.config.device_index;
         backend_config.busid = self.config.busid.clone();
@@ -336,9 +345,10 @@ impl LiveService {
     }
 
     fn upnp_client(&self) -> Result<AuraUpnpClient, ServiceError> {
+        let box_address = self.require_box_address()?;
         let (user, password) = self.credentials()?;
         Ok(AuraUpnpClient::with_port(
-            self.config.box_address,
+            box_address,
             self.config.upnp_port,
             user,
             password,
@@ -357,8 +367,9 @@ impl LiveService {
     }
 
     fn toggle_aura(&self) -> Result<(), ServiceError> {
+        let box_address = self.require_box_address()?;
         let (user, password) = self.credentials()?;
-        let client = AuraRestartClient::new(self.config.box_address, user, password);
+        let client = AuraRestartClient::new(box_address, user, password);
         client
             .restart()
             .map_err(|error| ServiceError::Unavailable(format!("AURA restart failed: {error}")))
