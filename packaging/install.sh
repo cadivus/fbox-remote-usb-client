@@ -22,7 +22,7 @@ if [ -z "$DESTDIR" ] && [ "$(id -u)" -eq 0 ]; then
     udevadm control --reload-rules || true
     modprobe vhci_hcd || true
     for node in /sys/devices/platform/vhci_hcd.*; do
-        [ -e "$node" ] || continue
+         [ -e "$node" ] || continue
         chgrp plugdev "$node/attach" "$node/detach" || true
         chmod 0660 "$node/attach" "$node/detach" || true
     done
@@ -32,12 +32,17 @@ cat <<EOF
 Installed fbox-usb binaries and Linux integration files.
 
 Next:
-  1. cp $PREFIX/share/fbox-usb/aura-usbd.env.example ~/.config/fbox-usb/aura-usbd.env
-  2. Set FBOX_PASSWORD in that file, then chmod 600 it.
-  3. systemctl --user daemon-reload
-  4. systemctl --user enable --now aura-usbd.service
-  5. Optional: systemctl --user enable --now fbox-tray.service
+   1. cp $PREFIX/share/fbox-usb/aura-usbd.env.example ~/.config/fbox-usb/aura-usbd.env
+   2. Set FBOX_HOST etc. in that file and chmod 600 it.
+   3. systemctl --user daemon-reload
+   4. systemctl --user enable --now aura-usbd.service
+   5. fbox-usb login      # store the box credential owner-only (0600)
+   6. Optional: systemctl --user enable --now fbox-tray.service
 
-Default attach mode uses pkexec and may show a polkit authentication prompt.
-Set FBOX_ATTACH_MODE=direct for plugdev-based udev-managed access.
+Notes:
+ - The daemon starts even without a credential; it reports "not logged in"
+   until you run \`fbox-usb login\`, or set FBOX_USER/FBOX_PASSWORD in the
+   env file as a fallback. After that, fbox-usb up/down work.
+ - Default attach mode uses pkexec and may show a polkit authentication prompt.
+   Set FBOX_ATTACH_MODE=direct for plugdev-based udev-managed access.
 EOF
