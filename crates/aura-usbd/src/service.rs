@@ -37,11 +37,47 @@ pub struct DeviceInfo {
     pub transferred: bool,
 }
 
+/// Where the active credentials came from (never secret; shown in `status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CredentialSource {
+    /// Persisted owner-only credentials file.
+    File,
+    /// `FBOX_USER`/`FBOX_PASSWORD` process environment (suppressed after logout).
+    Environment,
+    /// In-memory login not persisted (`--no-save`).
+    Memory,
+    /// No credentials available.
+    None,
+}
+
+/// Non-secret summary of the daemon's login state, safe over owner-only RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthStatus {
+    pub logged_in: bool,
+    /// User name only; the password is never exposed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub source: CredentialSource,
+    pub session_active: bool,
+}
+
+/// `login` request. `user` may be empty to keep the previously logged-in user;
+/// `password` is the plaintext box password (owner-only transport only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub user: Option<String>,
+    pub password: String,
+    pub save: bool,
+}
+
 /// Daemon-wide status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub healthy: bool,
     pub devices: Vec<DeviceInfo>,
+    /// Login state; `session_active` derives from the device registry.
+    pub auth: AuthStatus,
 }
 
 /// Service failure safe to send over RPC.
@@ -85,4 +121,11 @@ pub trait DeviceService: Send + Sync + 'static {
     fn status(&self) -> Result<DaemonStatus, ServiceError>;
     fn info(&self, index: usize) -> Result<DeviceInfo, ServiceError>;
     fn recover(&self, index: usize) -> Result<DeviceInfo, ServiceError>;
+
+    /// Authenticate and (optionally) persist credentials; re-establishes the
+    /// active source so a later logout cannot reactivate env fallback.
+    fn login(&self, request: LoginRequest) -> Result<AuthStatus, ServiceError>;
+    fn logout(&self) -> Result<AuthStatus, ServiceError>;
+    /// Current login state, never including the password.
+    fn auth_status(&self) -> Result<AuthStatus, ServiceError>;
 }

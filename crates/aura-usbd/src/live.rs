@@ -19,7 +19,10 @@ use usbip::server::UrbBackend;
 use usbip::wire::{oc, OpCommon, UsbDevice};
 use usbip::{AuraBackend, AuraBackendConfig, UsbIpServer};
 
-use crate::service::{DaemonStatus, DeviceInfo, DeviceService, DeviceState, ServiceError};
+use crate::credentials::CredentialManager;
+use crate::service::{
+    AuthStatus, DaemonStatus, DeviceInfo, DeviceService, DeviceState, LoginRequest, ServiceError,
+};
 
 /// How daemon writes vhci sysfs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,8 +37,6 @@ pub enum AttachMode {
 pub struct LiveConfig {
     pub box_address: SocketAddr,
     pub upnp_port: u16,
-    pub user: String,
-    pub password: String,
     pub device_index: usize,
     pub busid: String,
     pub busnum: u32,
@@ -45,8 +46,9 @@ pub struct LiveConfig {
 }
 
 impl LiveConfig {
-    /// Load configuration from environment. Password is optional so daemon can
-    /// start and expose status; `up` then reports missing credential.
+    /// Load configuration from environment. Box credentials resolve
+    /// through the credential manager (owner-only file or `FBOX_USER`);
+    /// when unset the daemon starts and reports "not logged in".
     pub fn from_env() -> Result<Self, ServiceError> {
         let host = std::env::var("FBOX_HOST")
             .map_err(|_| ServiceError::Invalid("FBOX_HOST is required".to_string()))?;
@@ -56,9 +58,6 @@ impl LiveConfig {
             .map_err(|error| ServiceError::Invalid(format!("resolve FBOX_HOST: {error}")))?
             .next()
             .ok_or_else(|| ServiceError::Invalid("FBOX_HOST resolved to no address".to_string()))?;
-        let user = std::env::var("FBOX_USER")
-            .map_err(|_| ServiceError::Invalid("FBOX_USER is required".to_string()))?;
-        let password = std::env::var("FBOX_PASSWORD").unwrap_or_default();
         let device_index = env_parse("FBOX_DEVICE_INDEX", 0usize)?;
         let busid = std::env::var("FBOX_BUSID").unwrap_or_else(|_| "1-1".to_string());
         let speed = match std::env::var("FBOX_USB_SPEED")
@@ -92,8 +91,6 @@ impl LiveConfig {
         Ok(Self {
             box_address: address,
             upnp_port: port,
-            user,
-            password,
             device_index,
             busid,
             busnum: env_parse("FBOX_BUSNUM", 1u32)?,
@@ -120,6 +117,7 @@ where
 /// Live device service.
 pub struct LiveService {
     config: LiveConfig,
+    manager: Arc<CredentialManager>,
     devices: Mutex<BTreeMap<usize, LiveDevice>>,
     helper_process: Mutex<Option<Child>>,
     recovery_lock: Mutex<()>,
@@ -137,6 +135,7 @@ impl LiveService {
     pub fn new(config: LiveConfig) -> Self {
         Self {
             config,
+            manager: Arc::new(CredentialManager::from_env()),
             devices: Mutex::new(BTreeMap::new()),
             helper_process: Mutex::new(None),
             recovery_lock: Mutex::new(()),
@@ -145,6 +144,29 @@ impl LiveService {
     }
     pub fn set_self_ref(&self, weak: Weak<LiveService>) {
         let _ = self.self_ref.set(weak);
+    }
+
+    /// Resolve active box credentials from the credential manager.
+    fn credentials(&self) -> Result<(String, String), ServiceError> {
+        let active = self
+            .manager
+            .current()
+            .map_err(|error| ServiceError::Unavailable(error.to_string()))?;
+        Ok((active.user, active.password))
+    }
+    fn session_active(&self) -> bool {
+        let devices = self
+            .devices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        devices.values().any(|device| device.backend.is_some())
+    }
+
+    /// Current login state plus whether a session is currently held.
+    fn current_auth(&self) -> Result<AuthStatus, ServiceError> {
+        let mut auth = self.manager.state();
+        auth.session_active = self.session_active();
+        Ok(auth)
     }
 
     fn attacher(&self) -> Result<Box<dyn DeviceAttacher>, ServiceError> {
@@ -193,16 +215,8 @@ impl LiveService {
     }
 
     fn open_backend(&self) -> Result<Arc<AuraBackend>, ServiceError> {
-        if self.config.password.is_empty() {
-            return Err(ServiceError::Unavailable(
-                "FBOX_PASSWORD is not configured".to_string(),
-            ));
-        }
-        let mut backend_config = AuraBackendConfig::new(
-            self.config.box_address,
-            self.config.user.clone(),
-            self.config.password.clone(),
-        );
+        let (user, password) = self.credentials()?;
+        let mut backend_config = AuraBackendConfig::new(self.config.box_address, user, password);
         backend_config.upnp_port = self.config.upnp_port;
         backend_config.device_index = self.config.device_index;
         backend_config.busid = self.config.busid.clone();
@@ -321,13 +335,14 @@ impl LiveService {
         Ok((attachment, server_thread))
     }
 
-    fn upnp_client(&self) -> AuraUpnpClient {
-        AuraUpnpClient::with_port(
+    fn upnp_client(&self) -> Result<AuraUpnpClient, ServiceError> {
+        let (user, password) = self.credentials()?;
+        Ok(AuraUpnpClient::with_port(
             self.config.box_address,
             self.config.upnp_port,
-            self.config.user.clone(),
-            self.config.password.clone(),
-        )
+            user,
+            password,
+        ))
     }
 
     fn local_devices(&self) -> Vec<DeviceInfo> {
@@ -342,11 +357,8 @@ impl LiveService {
     }
 
     fn toggle_aura(&self) -> Result<(), ServiceError> {
-        let client = AuraRestartClient::new(
-            self.config.box_address,
-            self.config.user.clone(),
-            self.config.password.clone(),
-        );
+        let (user, password) = self.credentials()?;
+        let client = AuraRestartClient::new(self.config.box_address, user, password);
         client
             .restart()
             .map_err(|error| ServiceError::Unavailable(format!("AURA restart failed: {error}")))
@@ -356,7 +368,7 @@ impl LiveService {
         let mut toggles = 0u32;
         let mut last_error = "recovery did not run".to_string();
         for attempt in 0..3 {
-            let mut upnp = self.upnp_client();
+            let mut upnp = self.upnp_client()?;
             let list = upnp.list_info().map_err(|error| {
                 ServiceError::Unavailable(format!("recovery list info: {error}"))
             })?;
@@ -419,7 +431,7 @@ impl Drop for LiveService {
 
 impl DeviceService for LiveService {
     fn list(&self) -> Result<Vec<DeviceInfo>, ServiceError> {
-        let mut upnp = self.upnp_client();
+        let mut upnp = self.upnp_client()?;
         let list = upnp
             .list_info()
             .map_err(|error| ServiceError::Unavailable(format!("AURA list: {error}")))?;
@@ -609,6 +621,7 @@ impl DeviceService for LiveService {
         Ok(DaemonStatus {
             healthy: true,
             devices: self.local_devices(),
+            auth: self.current_auth()?,
         })
     }
 
@@ -742,6 +755,24 @@ impl DeviceService for LiveService {
             },
         );
         Ok(info)
+    }
+
+    /// Authenticate and optionally persist credentials.
+    fn login(&self, request: LoginRequest) -> Result<AuthStatus, ServiceError> {
+        self.manager
+            .login(request.user, request.password, request.save)
+            .map_err(|error| ServiceError::Unavailable(error.to_string()))?;
+        self.current_auth()
+    }
+    fn logout(&self) -> Result<AuthStatus, ServiceError> {
+        self.manager
+            .logout()
+            .map_err(|error| ServiceError::Unavailable(error.to_string()))?;
+        self.current_auth()
+    }
+
+    fn auth_status(&self) -> Result<AuthStatus, ServiceError> {
+        self.current_auth()
     }
 }
 
