@@ -10,4 +10,5 @@ path = "src/main.rs"
 
 [dependencies]
 aura-usbd = { path = "../aura-usbd" }
+rpassword = "7.3"
 serde_json = { workspace = true }

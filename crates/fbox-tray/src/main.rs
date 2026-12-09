@@ -17,6 +17,8 @@ enum Command {
     Up(usize),
     Down(usize),
     Recover(usize),
+    Login,
+    Logout,
     Show,
     Quit,
 }
@@ -25,6 +27,8 @@ enum Command {
 enum Outcome {
     List(Vec<DeviceInfo>),
     Device(DeviceInfo),
+    /// `auth_status`/`login`/`logout` response carrying the new `logged_in` flag.
+    Auth(bool),
     Error(String),
 }
 
@@ -43,6 +47,10 @@ struct TrayApp {
     busy: bool,
     exit: bool,
     next_refresh: Instant,
+    logged_in: bool,
+    auth_polled: bool,
+    login_user: String,
+    login_password: String,
 }
 
 impl TrayApp {
@@ -63,7 +71,71 @@ impl TrayApp {
             busy: false,
             exit: false,
             next_refresh: now,
+            logged_in: false,
+            auth_polled: false,
+            login_user: String::new(),
+            login_password: String::new(),
         }
+    }
+
+    fn spawn(&mut self, closure: impl FnOnce() + Send + 'static) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        std::thread::spawn(closure);
+    }
+
+    /// Poll `auth_status` to learn whether a credential is active.
+    fn start_auth(&mut self) {
+        let client = self.client.clone();
+        let results = self.result_tx.clone();
+        self.spawn(move || {
+            let outcome = match client.call("auth_status", None) {
+                Ok(value) => match value["auth"]["logged_in"].as_bool() {
+                    Some(logged_in) => Outcome::Auth(logged_in),
+                    None => Outcome::Error("auth_status missing result".to_string()),
+                },
+                Err(error) => Outcome::Error(error),
+            };
+            let _ = results.send(WorkResult { outcome });
+        });
+    }
+
+    fn start_login(&mut self, user: String, password: String, save: bool) {
+        let client = self.client.clone();
+        let results = self.result_tx.clone();
+        let params = serde_json::json!({
+            "user": user,
+            "password": password,
+            "save": save,
+        });
+        self.spawn(move || {
+            let outcome = match client.call_params("login", params) {
+                Ok(value) => match value["logged_in"].as_bool() {
+                    Some(logged_in) => Outcome::Auth(logged_in),
+                    None => Outcome::Error("login missing result".to_string()),
+                },
+                Err(error) => Outcome::Error(error),
+            };
+            let _ = results.send(WorkResult { outcome });
+        });
+    }
+
+    fn start_logout(&mut self) {
+        let client = self.client.clone();
+        let results = self.result_tx.clone();
+        self.spawn(move || {
+            let outcome = match client.call("logout", None) {
+                Ok(value) => match value["logged_in"].as_bool() {
+                    Some(logged_in) => Outcome::Auth(logged_in),
+                    None => Outcome::Error("logout missing result".to_string()),
+                },
+                Err(error) => Outcome::Error(error),
+            };
+            let _ = results.send(WorkResult { outcome });
+        });
     }
 
     fn start_work(&mut self, method: &str, index: Option<usize>) {
@@ -95,6 +167,7 @@ impl TrayApp {
         self.busy = false;
         match result.outcome {
             Outcome::List(devices) => self.devices = devices,
+            Outcome::Auth(logged_in) => self.logged_in = logged_in,
             Outcome::Device(device) => {
                 if let Some(existing) = self
                     .devices
@@ -118,6 +191,8 @@ impl TrayApp {
             Command::Up(index) => self.start_work("up", Some(index)),
             Command::Down(index) => self.start_work("down", Some(index)),
             Command::Recover(index) => self.start_work("recover", Some(index)),
+            Command::Login => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
+            Command::Logout => self.start_logout(),
             Command::Show => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
@@ -125,6 +200,18 @@ impl TrayApp {
                 self.exit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+    }
+
+    /// First-run auth probe and periodic list refresh.
+    fn poll(&mut self) {
+        if !self.auth_polled {
+            self.auth_polled = true;
+            self.start_auth();
+            return;
+        }
+        if !self.busy && Instant::now() >= self.next_refresh {
+            self.start_work("list", None);
         }
     }
 }
@@ -137,12 +224,38 @@ impl eframe::App for TrayApp {
         while let Ok(result) = self.result_rx.try_recv() {
             self.apply_result(result);
         }
-        if !self.busy && Instant::now() >= self.next_refresh {
-            self.start_work("list", None);
-        }
+        self.poll();
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("FBox Remote USB");
+
+            if !self.logged_in {
+                // Inline first-run login form.
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("User:");
+                    ui.add(egui::TextEdit::singleline(&mut self.login_user));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Password:");
+                    ui.add(egui::TextEdit::singleline(&mut self.login_password).password(true));
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Login"))
+                        .clicked()
+                    {
+                        let user = self.login_user.trim().to_string();
+                        let password = std::mem::take(&mut self.login_password);
+                        if !user.is_empty() && !password.is_empty() {
+                            self.start_login(user, password, true);
+                        }
+                    }
+                    if self.busy {
+                        ui.add(egui::Spinner::new());
+                    }
+                });
+                ui.label("Credential is stored owner-only (0600) by the daemon.");
+            }
+
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(!self.busy, egui::Button::new("Refresh"))
@@ -240,6 +353,8 @@ fn command_for_menu(id: &MenuId) -> Command {
         "connect" => Command::Up(0),
         "disconnect" => Command::Down(0),
         "recover" => Command::Recover(0),
+        "login" => Command::Login,
+        "logout" => Command::Logout,
         "quit" => Command::Quit,
         _ => Command::Refresh,
     }
@@ -290,8 +405,18 @@ fn start_tray(commands: Sender<Command>) -> Result<(), String> {
         let connect = MenuItem::new("Connect device", true, None);
         let disconnect = MenuItem::new("Disconnect device", true, None);
         let recover = MenuItem::new("Recover claim", true, None);
+        let login = MenuItem::new("Login", true, None);
+        let logout = MenuItem::new("Logout", true, None);
         let quit = MenuItem::new("Quit", true, None);
-        for item in [&refresh, &connect, &disconnect, &recover, &quit] {
+        for item in [
+            &refresh,
+            &connect,
+            &disconnect,
+            &recover,
+            &login,
+            &logout,
+            &quit,
+        ] {
             if let Err(error) = menu.append(item) {
                 let _ = ready_tx.send(Err(format!("build tray menu: {error}")));
                 return;
@@ -340,9 +465,9 @@ fn start_tray(_commands: Sender<Command>) -> Result<(), String> {
 
 fn usage() -> &'static str {
     "usage: fbox-tray [--socket PATH]\n\
-     \n\
+      \n\
      FBox Remote USB Client system tray. Daemon socket defaults to\n\
-     $XDG_CACHE_HOME/fbox-usb/aura-usbd.sock or ~/.cache/fbox-usb/aura-usbd.sock.\n"
+      $XDG_CACHE_HOME/fbox-usb/aura-usbd.sock or ~/.cache/fbox-usb/aura-usbd.sock.\n"
 }
 
 fn parse_args(args: &[String]) -> Result<PathBuf, String> {
@@ -375,7 +500,7 @@ fn run(socket: PathBuf) -> Result<(), String> {
 
     let client = RpcClient::new(socket);
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([460.0, 280.0])
+        .with_inner_size([460.0, 300.0])
         .with_min_inner_size([380.0, 220.0]);
     let options = eframe::NativeOptions {
         viewport,
@@ -421,6 +546,14 @@ mod tests {
         assert!(matches!(
             command_for_menu(&MenuId::new("disconnect")),
             Command::Down(0)
+        ));
+        assert!(matches!(
+            command_for_menu(&MenuId::new("login")),
+            Command::Login
+        ));
+        assert!(matches!(
+            command_for_menu(&MenuId::new("logout")),
+            Command::Logout
         ));
         assert!(matches!(
             command_for_menu(&MenuId::new("quit")),

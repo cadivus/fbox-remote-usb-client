@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::service::{DeviceService, ServiceError};
+use crate::service::{DeviceService, LoginRequest, ServiceError};
 
 const MAX_REQUEST_LINE: usize = 64 * 1024;
 
@@ -223,6 +223,23 @@ fn dispatch(request: RpcRequest, service: &dyn DeviceService) -> RpcResponse {
         "status" => service.status().map(json_value).map_err(service_error),
         "info" => indexed(request.params, |index| service.info(index)),
         "recover" => indexed(request.params, |index| service.recover(index)),
+        "auth_status" => service.auth_status().map(json_value).map_err(service_error),
+        "logout" => service.logout().map(json_value).map_err(service_error),
+
+        "login" => {
+            let params = request.params.unwrap_or(Value::Null);
+            match serde_json::from_value::<LoginRequest>(params) {
+                Ok(request) => service
+                    .login(request)
+                    .map(json_value)
+                    .map_err(service_error),
+                Err(error) => Err(RpcErrorBody {
+                    code: -32602,
+                    message: error.to_string(),
+                }),
+            }
+        }
+
         method => {
             return error_response(request.id, -32601, &format!("unknown method {method:?}"));
         }
@@ -328,11 +345,20 @@ impl RpcClient {
         &self.socket
     }
 
-    /// Call one daemon method and return its `result` value.
+    /// Call one daemon method with an object `params` and return its `result` value.
+    pub fn call_params(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.exchange(request_object_params(1, method, params))
+    }
+
+    /// Call one daemon method by device index and return its `result` value.
     pub fn call(&self, method: &str, index: Option<usize>) -> Result<Value, String> {
+        self.exchange(request_object(1, method, index))
+    }
+
+    /// Perform one JSON-RPC round trip and extract the `result` field.
+    fn exchange(&self, request: Value) -> Result<Value, String> {
         let mut stream = UnixStream::connect(&self.socket)
             .map_err(|error| format!("connect {}: {error}", self.socket.display()))?;
-        let request = request_object(1, method, index);
         let mut encoded = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
         encoded.push(b'\n');
         stream
@@ -379,10 +405,22 @@ pub fn request_object(id: u64, method: &str, index: Option<usize>) -> Value {
     }
 }
 
+/// Build a request object carrying explicit `params` (used by `login`).
+pub fn request_object_params(id: u64, method: &str, params: Value) -> Value {
+    json!({
+     "jsonrpc": "2.0",
+     "id": id,
+     "method": method,
+     "params": params,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::{DaemonStatus, DeviceInfo, DeviceState};
+    use crate::service::{
+        AuthStatus, CredentialSource, DaemonStatus, DeviceInfo, DeviceState, LoginRequest,
+    };
     use std::sync::Mutex;
 
     struct MockService {
@@ -436,6 +474,13 @@ mod tests {
             Ok(DaemonStatus {
                 healthy: true,
                 devices: self.list()?,
+
+                auth: AuthStatus {
+                    logged_in: false,
+                    user: None,
+                    source: CredentialSource::None,
+                    session_active: false,
+                },
             })
         }
 
@@ -450,6 +495,33 @@ mod tests {
 
         fn recover(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
             self.info(index)
+        }
+
+        fn login(&self, request: LoginRequest) -> Result<AuthStatus, ServiceError> {
+            Ok(AuthStatus {
+                logged_in: true,
+                user: request.user,
+                source: CredentialSource::File,
+                session_active: false,
+            })
+        }
+
+        fn logout(&self) -> Result<AuthStatus, ServiceError> {
+            Ok(AuthStatus {
+                logged_in: false,
+                user: None,
+                source: CredentialSource::None,
+                session_active: false,
+            })
+        }
+
+        fn auth_status(&self) -> Result<AuthStatus, ServiceError> {
+            Ok(AuthStatus {
+                logged_in: false,
+                user: None,
+                source: CredentialSource::None,
+                session_active: false,
+            })
         }
     }
 
