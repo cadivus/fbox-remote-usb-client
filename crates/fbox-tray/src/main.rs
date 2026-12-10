@@ -8,11 +8,18 @@ use aura_usbd::{
     RpcClientError,
 };
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use eframe::egui;
-use tray_icon::menu::{MenuEvent, MenuId, MenuItem};
+use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke};
+use tray_icon::menu::{MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIconBuilder, TrayIconEvent};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+// Accent palette
+const ACCENT_GREEN: Color32 = Color32::from_rgb(0, 168, 84);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(45, 130, 230);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(230, 160, 30);
+const ACCENT_RED: Color32 = Color32::from_rgb(220, 65, 65);
+const TEXT_MUTED: Color32 = Color32::from_rgb(145, 152, 165);
 
 #[derive(Debug, Clone)]
 enum Command {
@@ -51,6 +58,7 @@ struct TrayApp {
     error: Option<String>,
     busy: bool,
     exit: bool,
+    window_visible: bool,
     next_refresh: Instant,
     auth: Option<AuthStatus>,
     auth_polled: bool,
@@ -77,6 +85,7 @@ impl TrayApp {
             error: None,
             busy: false,
             exit: false,
+            window_visible: true,
             next_refresh: now,
             auth: None,
             auth_polled: false,
@@ -181,6 +190,9 @@ impl TrayApp {
                 self.daemon_error = None;
             }
             Outcome::Auth(status) => {
+                if !status.logged_in {
+                    self.devices.clear();
+                }
                 self.auth = Some(status);
                 self.daemon_unreachable = false;
                 self.daemon_error = None;
@@ -211,17 +223,27 @@ impl TrayApp {
         self.next_refresh = Instant::now() + REFRESH_INTERVAL;
     }
 
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
     fn handle_command(&mut self, command: Command, ctx: &egui::Context) {
         match command {
             Command::Refresh => self.start_work("list", None),
             Command::Up(index) => self.start_work("up", Some(index)),
             Command::Down(index) => self.start_work("down", Some(index)),
             Command::Recover(index) => self.start_work("recover", Some(index)),
-            Command::Login => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
+            Command::Login => self.show_window(ctx),
             Command::Logout => self.start_logout(),
-            Command::Show => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
+            Command::Show => self.show_window(ctx),
             Command::Quit => {
                 self.exit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -239,7 +261,7 @@ impl TrayApp {
         if !self.busy && Instant::now() >= self.next_refresh {
             if self.daemon_unreachable {
                 self.start_auth();
-            } else {
+            } else if self.auth.as_ref().is_some_and(|a| a.logged_in) {
                 self.start_work("list", None);
             }
         }
@@ -248,6 +270,13 @@ impl TrayApp {
 
 impl eframe::App for TrayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Intercept window 'X' button so closing the window hides to the system tray
+        // rather than terminating the process. Only allow actual close when `self.exit` is set.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.exit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_window(ctx);
+        }
+
         while let Ok(command) = self.commands.try_recv() {
             self.handle_command(command, ctx);
         }
@@ -256,154 +285,387 @@ impl eframe::App for TrayApp {
         }
         self.poll();
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("FBox Remote USB");
-
-            if self.daemon_unreachable {
-                ui.separator();
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    "Daemon unreachable — credentials cannot be checked yet.",
-                );
-                if let Some(error) = &self.daemon_error {
-                    ui.label(error);
-                }
-                ui.label(format!("Socket: {}", self.client.socket_path().display()));
-                ui.label(
-                    "Start aura-usbd, then retry. Example: \
-                     systemctl --user start aura-usbd.service",
-                );
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Retry daemon"))
-                    .clicked()
-                {
-                    self.start_auth();
-                }
-            } else {
-                let logged_in = self.auth.as_ref().is_some_and(|status| status.logged_in);
-                if !logged_in {
-                    // Inline first-run login form.
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("User:");
-                        ui.add(egui::TextEdit::singleline(&mut self.login_user));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Password:");
-                        ui.add(egui::TextEdit::singleline(&mut self.login_password).password(true));
-                        if ui
-                            .add_enabled(!self.busy, egui::Button::new("Login"))
-                            .clicked()
-                        {
-                            let user = self.login_user.trim().to_string();
-                            let password = std::mem::take(&mut self.login_password);
-                            if !user.is_empty() && !password.is_empty() {
-                                self.start_login(user, password, true);
-                            }
-                        }
-                        if self.busy {
-                            ui.add(egui::Spinner::new());
-                        }
-                    });
-                    ui.label("Credential is stored owner-only (0600) by the daemon.");
-                } else if self
-                    .auth
-                    .as_ref()
-                    .is_some_and(|status| status.source == CredentialSource::Environment)
-                {
-                    ui.separator();
-                    ui.label("Credentials are managed by the daemon environment.");
-                }
-            }
-
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Refresh"))
-                    .clicked()
-                {
-                    self.start_work("list", None);
-                }
-                if self.busy {
-                    ui.add(egui::Spinner::new());
-                }
-            });
-
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            if self.devices.is_empty() && !self.busy && !self.daemon_unreachable {
-                ui.label("No USB devices reported by FRITZ!Box.");
-            }
-
-            let devices = self.devices.clone();
-            for device in &devices {
-                ui.separator();
-                let title = device
-                    .name
-                    .clone()
-                    .or_else(|| device.manufacturer.clone())
-                    .unwrap_or_else(|| format!("USB device {}", device.index));
-                ui.heading(title);
-                ui.label(format!(
-                    "State: {} | Box claim: {}",
-                    state_label(device.state),
-                    device
-                        .box_status
-                        .map(|status| status.to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
-                ));
-                if let (Some(vid), Some(pid)) = (device.vid, device.pid) {
-                    ui.label(format!("USB ID: {vid:04x}:{pid:04x}"));
-                }
-
-                ui.horizontal(|ui| {
-                    let can_connect = !matches!(
-                        device.state,
-                        DeviceState::Attached | DeviceState::Connecting
-                    );
-                    if ui
-                        .add_enabled(!self.busy && can_connect, egui::Button::new("Connect"))
-                        .clicked()
-                    {
-                        self.start_work("up", Some(device.index));
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy && device.state == DeviceState::Attached,
-                            egui::Button::new("Disconnect"),
-                        )
-                        .clicked()
-                    {
-                        self.start_work("down", Some(device.index));
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy && device.state == DeviceState::Failed,
-                            egui::Button::new("Recover claim"),
-                        )
-                        .clicked()
-                    {
-                        self.start_work("recover", Some(device.index));
-                    }
-                });
-            }
-        });
-
+        // Keep background polling alive even when window is hidden
         if self.exit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
         ctx.request_repaint_after(Duration::from_millis(500));
+
+        if !self.window_visible {
+            return;
+        }
+
+        let logged_in = self.auth.as_ref().is_some_and(|s| s.logged_in);
+
+        // Top header bar with title, session info, Refresh, and Logout
+        egui::TopBottomPanel::top("header_panel")
+            .frame(
+                egui::Frame::none()
+                    .fill(ctx.style().visuals.panel_fill)
+                    .inner_margin(Margin::symmetric(16.0, 12.0))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        ctx.style().visuals.widgets.noninteractive.bg_stroke.color,
+                    )),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // Status dot + Title
+                    let dot_color = if self.daemon_unreachable {
+                        ACCENT_RED
+                    } else if logged_in {
+                        ACCENT_GREEN
+                    } else {
+                        ACCENT_AMBER
+                    };
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 4.5, dot_color);
+
+                    ui.label(RichText::new("FBox Remote USB").size(17.0).strong());
+
+                    if self.busy {
+                        ui.add_space(4.0);
+                        ui.add(egui::Spinner::new().size(14.0));
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Direct Logout button in window header when logged in
+                        if !self.daemon_unreachable && logged_in {
+                            let is_env = self
+                                .auth
+                                .as_ref()
+                                .is_some_and(|s| s.source == CredentialSource::Environment);
+
+                            let logout_btn =
+                                egui::Button::new(RichText::new("Log out").color(if is_env {
+                                    TEXT_MUTED
+                                } else {
+                                    ACCENT_RED
+                                }))
+                                .rounding(Rounding::same(6.0));
+
+                            let response = ui.add_enabled(!self.busy && !is_env, logout_btn);
+                            if is_env {
+                                response.on_hover_text(
+                                    "Credentials are managed by daemon environment variables",
+                                );
+                            } else if response.clicked() {
+                                self.start_logout();
+                            }
+
+                            if let Some(user) = self.auth.as_ref().and_then(|s| s.user.as_deref()) {
+                                ui.label(
+                                    RichText::new(format!("@{user}"))
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        }
+
+                        if !self.daemon_unreachable && logged_in {
+                            let refresh_btn =
+                                egui::Button::new("↻ Refresh").rounding(Rounding::same(6.0));
+                            if ui.add_enabled(!self.busy, refresh_btn).clicked() {
+                                self.start_work("list", None);
+                            }
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(ctx.style().visuals.extreme_bg_color)
+                    .inner_margin(Margin::same(16.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if let Some(error) = &self.error {
+                        render_banner(ui, ACCENT_RED, error);
+                        ui.add_space(10.0);
+                    }
+
+                    if self.daemon_unreachable {
+                        render_card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Daemon Unreachable")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(ACCENT_RED),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            if let Some(error) = &self.daemon_error {
+                                ui.label(RichText::new(error).size(12.5).color(TEXT_MUTED));
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Socket: {}",
+                                    self.client.socket_path().display()
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Start the service and retry:").size(12.5));
+                            ui.label(
+                                RichText::new("systemctl --user start aura-usbd.service")
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(ACCENT_BLUE),
+                            );
+                            ui.add_space(12.0);
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new("Retry Connection")
+                                        .min_size(egui::vec2(130.0, 30.0))
+                                        .rounding(Rounding::same(6.0)),
+                                )
+                                .clicked()
+                            {
+                                self.start_auth();
+                            }
+                        });
+                        return;
+                    }
+
+                    if !logged_in {
+                        render_card(ui, |ui| {
+                            ui.label(RichText::new("Sign in to FRITZ!Box").size(15.5).strong());
+                            ui.label(
+                                RichText::new(
+                                    "Credentials are stored owner-only (0600) by the local daemon.",
+                                )
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(12.0);
+
+                            egui::Grid::new("login_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 10.0])
+                                .show(ui, |ui| {
+                                    ui.label("Username");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.login_user)
+                                            .desired_width(240.0)
+                                            .hint_text("fbox-user"),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Password");
+                                    let pw_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.login_password)
+                                            .password(true)
+                                            .desired_width(240.0),
+                                    );
+                                    ui.end_row();
+
+                                    // Allow submitting with Enter key
+                                    if pw_resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        let user = self.login_user.trim().to_string();
+                                        let password = std::mem::take(&mut self.login_password);
+                                        if !user.is_empty() && !password.is_empty() {
+                                            self.start_login(user, password, true);
+                                        }
+                                    }
+                                });
+
+                            ui.add_space(14.0);
+                            let can_submit = !self.busy
+                                && !self.login_user.trim().is_empty()
+                                && !self.login_password.is_empty();
+
+                            let login_btn = egui::Button::new(
+                                RichText::new("Sign In").color(Color32::WHITE).strong(),
+                            )
+                            .fill(ACCENT_GREEN)
+                            .min_size(egui::vec2(100.0, 30.0))
+                            .rounding(Rounding::same(6.0));
+
+                            if ui.add_enabled(can_submit, login_btn).clicked() {
+                                let user = self.login_user.trim().to_string();
+                                let password = std::mem::take(&mut self.login_password);
+                                self.start_login(user, password, true);
+                            }
+                        });
+                        return;
+                    }
+
+                    // Device list
+                    if self.devices.is_empty() && !self.busy {
+                        render_card(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(16.0);
+                                ui.label(RichText::new("No USB devices found").size(14.5).strong());
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Plug a USB device into your FRITZ!Box or click Refresh.",
+                                    )
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.add_space(16.0);
+                            });
+                        });
+                        return;
+                    }
+
+                    let devices = self.devices.clone();
+                    for device in &devices {
+                        render_device_card(ui, device, self.busy, |method, idx| {
+                            self.start_work(method, Some(idx));
+                        });
+                        ui.add_space(10.0);
+                    }
+                });
+            });
     }
 }
 
-fn state_label(state: DeviceState) -> &'static str {
+fn render_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let visuals = ui.visuals();
+    egui::Frame::none()
+        .fill(visuals.panel_fill)
+        .stroke(Stroke::new(
+            1.0_f32,
+            visuals.widgets.noninteractive.bg_stroke.color,
+        ))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::same(14.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn render_banner(ui: &mut egui::Ui, accent: Color32, text: &str) {
+    egui::Frame::none()
+        .fill(accent.linear_multiply(0.15))
+        .stroke(Stroke::new(1.0_f32, accent.linear_multiply(0.5)))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(text).color(accent).size(12.5));
+        });
+}
+
+fn render_device_card(
+    ui: &mut egui::Ui,
+    device: &DeviceInfo,
+    busy: bool,
+    mut on_action: impl FnMut(&str, usize),
+) {
+    render_card(ui, |ui| {
+        let title = device
+            .name
+            .clone()
+            .or_else(|| device.manufacturer.clone())
+            .unwrap_or_else(|| format!("USB Device #{}", device.index));
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(14.5).strong());
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (label, color) = state_badge(device.state);
+                egui::Frame::none()
+                    .fill(color.linear_multiply(0.18))
+                    .stroke(Stroke::new(1.0_f32, color.linear_multiply(0.5)))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::symmetric(8.0, 2.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(label).size(11.5).strong().color(color));
+                    });
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if let (Some(vid), Some(pid)) = (device.vid, device.pid) {
+                ui.label(
+                    RichText::new(format!("ID {vid:04x}:{pid:04x}"))
+                        .monospace()
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.label(RichText::new("•").color(TEXT_MUTED));
+            }
+            let claim = device
+                .box_status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            ui.label(
+                RichText::new(format!("Box claim: {claim}"))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+            );
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let can_connect = !matches!(
+                device.state,
+                DeviceState::Attached | DeviceState::Connecting
+            );
+            let connect_btn =
+                egui::Button::new(RichText::new("Connect").color(if can_connect && !busy {
+                    Color32::WHITE
+                } else {
+                    TEXT_MUTED
+                }))
+                .fill(if can_connect && !busy {
+                    ACCENT_GREEN
+                } else {
+                    ui.visuals().widgets.inactive.bg_fill
+                })
+                .rounding(Rounding::same(6.0));
+
+            if ui.add_enabled(!busy && can_connect, connect_btn).clicked() {
+                on_action("up", device.index);
+            }
+
+            let disconnect_btn = egui::Button::new("Disconnect").rounding(Rounding::same(6.0));
+            if ui
+                .add_enabled(
+                    !busy && device.state == DeviceState::Attached,
+                    disconnect_btn,
+                )
+                .clicked()
+            {
+                on_action("down", device.index);
+            }
+
+            if device.state == DeviceState::Failed {
+                let recover_btn =
+                    egui::Button::new(RichText::new("Recover Claim").color(ACCENT_AMBER))
+                        .rounding(Rounding::same(6.0));
+                if ui.add_enabled(!busy, recover_btn).clicked() {
+                    on_action("recover", device.index);
+                }
+            }
+        });
+    });
+}
+
+fn state_badge(state: DeviceState) -> (&'static str, Color32) {
     match state {
-        DeviceState::Closed => "closed",
-        DeviceState::Connecting => "connecting",
-        DeviceState::Attached => "attached",
-        DeviceState::Detached => "detached",
-        DeviceState::Recovering => "recovering",
-        DeviceState::Failed => "failed",
+        DeviceState::Closed => ("Closed", TEXT_MUTED),
+        DeviceState::Connecting => ("Connecting…", ACCENT_BLUE),
+        DeviceState::Attached => ("Attached", ACCENT_GREEN),
+        DeviceState::Detached => ("Detached", TEXT_MUTED),
+        DeviceState::Recovering => ("Recovering…", ACCENT_AMBER),
+        DeviceState::Failed => ("Failed", ACCENT_RED),
     }
 }
 
@@ -421,6 +683,7 @@ fn rpc_outcome(error: RpcClientError) -> Outcome {
 
 fn command_for_menu(id: &MenuId) -> Command {
     match id.0.as_str() {
+        "show" => Command::Show,
         "refresh" => Command::Refresh,
         "connect" => Command::Up(0),
         "disconnect" => Command::Down(0),
@@ -428,7 +691,7 @@ fn command_for_menu(id: &MenuId) -> Command {
         "login" => Command::Login,
         "logout" => Command::Logout,
         "quit" => Command::Quit,
-        _ => Command::Refresh,
+        _ => Command::Show,
     }
 }
 
@@ -473,22 +736,30 @@ fn start_tray(commands: Sender<Command>) -> Result<(), String> {
             return;
         }
         let menu = Menu::new();
-        let refresh = MenuItem::new("Refresh", true, None);
-        let connect = MenuItem::new("Connect device", true, None);
-        let disconnect = MenuItem::new("Disconnect device", true, None);
-        let recover = MenuItem::new("Recover claim", true, None);
-        let login = MenuItem::new("Login", true, None);
-        let logout = MenuItem::new("Logout", true, None);
-        let quit = MenuItem::new("Quit", true, None);
-        for item in [
+        let show = MenuItem::with_id("show", "Open FBox Remote USB Client", true, None);
+        let refresh = MenuItem::with_id("refresh", "Refresh", true, None);
+        let connect = MenuItem::with_id("connect", "Connect device", true, None);
+        let disconnect = MenuItem::with_id("disconnect", "Disconnect device", true, None);
+        let recover = MenuItem::with_id("recover", "Recover claim", true, None);
+        let login = MenuItem::with_id("login", "Login", true, None);
+        let logout = MenuItem::with_id("logout", "Logout", true, None);
+        let quit = MenuItem::with_id("quit", "Quit", true, None);
+
+        let items: [&dyn tray_icon::menu::IsMenuItem; 11] = [
+            &show,
+            &PredefinedMenuItem::separator(),
             &refresh,
             &connect,
             &disconnect,
             &recover,
+            &PredefinedMenuItem::separator(),
             &login,
             &logout,
+            &PredefinedMenuItem::separator(),
             &quit,
-        ] {
+        ];
+
+        for item in items {
             if let Err(error) = menu.append(item) {
                 let _ = ready_tx.send(Err(format!("build tray menu: {error}")));
                 return;
@@ -566,6 +837,14 @@ fn parse_args(args: &[String]) -> Result<PathBuf, String> {
     }
 }
 
+fn configure_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.visuals.window_rounding = Rounding::same(10.0);
+    ctx.set_style(style);
+}
+
 fn run(socket: PathBuf) -> Result<(), String> {
     let (command_tx, command_rx) = unbounded();
     let (result_tx, result_rx) = unbounded();
@@ -573,8 +852,8 @@ fn run(socket: PathBuf) -> Result<(), String> {
 
     let client = RpcClient::new(socket);
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([460.0, 300.0])
-        .with_min_inner_size([380.0, 220.0]);
+        .with_inner_size([480.0, 380.0])
+        .with_min_inner_size([400.0, 280.0]);
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -582,7 +861,10 @@ fn run(socket: PathBuf) -> Result<(), String> {
     eframe::run_native(
         "FBox Remote USB",
         options,
-        Box::new(move |_cc| Box::new(TrayApp::new(client, command_rx, result_tx, result_rx))),
+        Box::new(move |cc| {
+            configure_style(&cc.egui_ctx);
+            Box::new(TrayApp::new(client, command_rx, result_tx, result_rx))
+        }),
     )
     .map_err(|error| format!("run desktop client: {error}"))?;
     Ok(())
@@ -612,6 +894,10 @@ mod tests {
 
     #[test]
     fn menu_ids_map_to_daemon_commands() {
+        assert!(matches!(
+            command_for_menu(&MenuId::new("show")),
+            Command::Show
+        ));
         assert!(matches!(
             command_for_menu(&MenuId::new("connect")),
             Command::Up(0)
