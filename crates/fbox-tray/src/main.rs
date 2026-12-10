@@ -13,6 +13,8 @@ use tray_icon::menu::{MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIconBuilder, TrayIconEvent};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_BOX_HOST: &str = "192.168.178.1";
+const DEFAULT_UPNP_PORT: u16 = 49000;
 
 // Accent palette
 const ACCENT_GREEN: Color32 = Color32::from_rgb(0, 168, 84);
@@ -64,6 +66,7 @@ struct TrayApp {
     auth_polled: bool,
     daemon_unreachable: bool,
     daemon_error: Option<String>,
+    login_host: String,
     login_user: String,
     login_password: String,
 }
@@ -91,6 +94,7 @@ impl TrayApp {
             auth_polled: false,
             daemon_unreachable: false,
             daemon_error: None,
+            login_host: DEFAULT_BOX_HOST.to_string(),
             login_user: String::new(),
             login_password: String::new(),
         }
@@ -121,10 +125,11 @@ impl TrayApp {
         });
     }
 
-    fn start_login(&mut self, user: String, password: String, save: bool) {
+    fn start_login(&mut self, host: String, user: String, password: String, save: bool) {
         let client = self.client.clone();
         let results = self.result_tx.clone();
         let params = serde_json::json!({
+            "host": normalize_host(host.trim()),
             "user": user,
             "password": password,
             "save": save,
@@ -452,6 +457,14 @@ impl eframe::App for TrayApp {
                                 .num_columns(2)
                                 .spacing([12.0, 10.0])
                                 .show(ui, |ui| {
+                                    ui.label("Host");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.login_host)
+                                            .desired_width(240.0)
+                                            .hint_text(DEFAULT_BOX_HOST),
+                                    );
+                                    ui.end_row();
+
                                     ui.label("Username");
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.login_user)
@@ -472,16 +485,21 @@ impl eframe::App for TrayApp {
                                     if pw_resp.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                     {
+                                        let host = self.login_host.trim().to_string();
                                         let user = self.login_user.trim().to_string();
                                         let password = std::mem::take(&mut self.login_password);
-                                        if !user.is_empty() && !password.is_empty() {
-                                            self.start_login(user, password, true);
+                                        if !host.is_empty()
+                                            && !user.is_empty()
+                                            && !password.is_empty()
+                                        {
+                                            self.start_login(host, user, password, true);
                                         }
                                     }
                                 });
 
                             ui.add_space(14.0);
                             let can_submit = !self.busy
+                                && !self.login_host.trim().is_empty()
                                 && !self.login_user.trim().is_empty()
                                 && !self.login_password.is_empty();
 
@@ -493,9 +511,10 @@ impl eframe::App for TrayApp {
                             .rounding(Rounding::same(6.0));
 
                             if ui.add_enabled(can_submit, login_btn).clicked() {
+                                let host = self.login_host.trim().to_string();
                                 let user = self.login_user.trim().to_string();
                                 let password = std::mem::take(&mut self.login_password);
-                                self.start_login(user, password, true);
+                                self.start_login(host, user, password, true);
                             }
                         });
                         return;
@@ -666,6 +685,15 @@ fn state_badge(state: DeviceState) -> (&'static str, Color32) {
         DeviceState::Detached => ("Detached", TEXT_MUTED),
         DeviceState::Recovering => ("Recovering…", ACCENT_AMBER),
         DeviceState::Failed => ("Failed", ACCENT_RED),
+    }
+}
+
+/// Match CLI login: bare hosts use the standard UPnP control port.
+fn normalize_host(host: &str) -> String {
+    if host.contains(':') {
+        host.to_string()
+    } else {
+        format!("{host}:{DEFAULT_UPNP_PORT}")
     }
 }
 
@@ -924,6 +952,12 @@ mod tests {
     fn default_socket_uses_daemon_location() {
         let args = parse_args(&[]).expect("socket");
         assert!(args.ends_with("fbox-usb/aura-usbd.sock"));
+    }
+
+    #[test]
+    fn login_host_defaults_to_standard_upnp_port() {
+        assert_eq!(normalize_host("192.168.178.1"), "192.168.178.1:49000");
+        assert_eq!(normalize_host("192.168.178.2:49000"), "192.168.178.2:49000");
     }
 
     #[test]
