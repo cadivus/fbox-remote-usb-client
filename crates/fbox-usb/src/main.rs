@@ -197,12 +197,14 @@ fn normalize_host(host: &str) -> String {
     }
 }
 fn prompt_box_host() -> Option<String> {
-    use std::io::IsTerminal;
+    use std::io::{self, IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
         return None;
     }
+    print!("FRITZ!Box host [{}]: ", DEFAULT_BOX_HOST);
+    io::stdout().flush().ok();
     let mut raw = String::new();
-    if std::io::stdin().lock().read_line(&mut raw).is_err() {
+    if io::stdin().lock().read_line(&mut raw).is_err() {
         return None;
     }
     let trimmed = raw
@@ -229,13 +231,19 @@ fn handle_login(client: &RpcClient, options: &Options) -> ExitCode {
     };
     let user = match &options.user {
         Some(user) => user.clone(),
-        None => match rpassword::prompt_password("FRITZ!Box user: ") {
-            Ok(user) => user,
-            Err(error) => {
-                eprintln!("fbox-usb: {error}");
-                return ExitCode::FAILURE;
+        None => {
+            use std::io::{self, Write};
+            print!("FRITZ!Box user: ");
+            io::stdout().flush().ok();
+            let mut user = String::new();
+            match io::stdin().lock().read_line(&mut user) {
+                Ok(_) => user.trim_end_matches(&['\n', '\r'][..]).to_string(),
+                Err(error) => {
+                    eprintln!("fbox-usb: {error}");
+                    return ExitCode::FAILURE;
+                }
             }
-        },
+        }
     };
     if user.is_empty() {
         eprintln!("fbox-usb: a user name is required");
