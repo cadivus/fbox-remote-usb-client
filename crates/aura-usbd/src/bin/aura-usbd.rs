@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use aura_usbd::{default_socket_path, LiveConfig, LiveService, RpcServer};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 
 fn main() -> std::process::ExitCode {
     let mut socket_path = match default_socket_path() {
@@ -50,6 +52,7 @@ fn main() -> std::process::ExitCode {
         }
     };
     println!("ready {}", socket_path.display());
+    install_shutdown_handler(server.shutdown_handle());
     match server.run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -57,4 +60,21 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// Stop RPC loop on SIGTERM/SIGINT so `RpcServer::drop` removes stale socket.
+fn install_shutdown_handler(shutdown: aura_usbd::ShutdownHandle) {
+    std::thread::spawn(move || {
+        let mut signals = match Signals::new([SIGTERM, SIGINT]) {
+            Ok(signals) => signals,
+            Err(error) => {
+                eprintln!("aura-usbd: install signal handler: {error}");
+                return;
+            }
+        };
+        // Block on the first signal, then ask the loop to stop once.
+        if let Some(_signal) = signals.forever().next() {
+            shutdown.shutdown();
+        }
+    });
 }

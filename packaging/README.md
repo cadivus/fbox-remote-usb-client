@@ -49,7 +49,20 @@ Set `FBOX_PASSWORD` in env file. Never place password in command line or committ
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now aura-usbd.service
+fbox-usb connect
 ```
+
+First run: `fbox-usb connect` prompts for the FRITZ!Box host (default
+`192.168.178.1`), the user, and the password, then writes them together to the
+owner-only credential store. The daemon reads that store, so `FBOX_HOST` in the
+env file is optional once a host is stored; the daemon starts without it and
+resolves the host lazily on box-facing operations (stored value, then
+`FBOX_HOST`, then the `192.168.178.1:49000` default). For scripted refresh, use
+`fbox-usb login --user <u> --host <h> --password-stdin`.
+
+Daemon must be running before `fbox-usb login` / `connect`: login is an RPC
+operation, not a daemon bootstrap. If daemon is stopped, CLI reports it as
+unreachable rather than treating it as failed authentication.
 
 Start tray after daemon (optional):
 

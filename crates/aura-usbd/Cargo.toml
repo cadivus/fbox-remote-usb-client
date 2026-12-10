@@ -19,4 +19,5 @@ host-export = { path = "../host-export" }
 libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+signal-hook = "0.3"
 usbip = { path = "../usbip" }

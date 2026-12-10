@@ -16,8 +16,8 @@ use crate::service::{DeviceService, LoginRequest, ServiceError};
 
 const MAX_REQUEST_LINE: usize = 64 * 1024;
 
-/// JSON-RPC request.
-#[derive(Debug, Deserialize)]
+/// JSON-RPC request. Deliberately not `Debug`: login params contain a secret.
+#[derive(Deserialize)]
 struct RpcRequest {
     jsonrpc: String,
     id: Value,
@@ -53,6 +53,66 @@ pub struct ShutdownHandle {
 impl ShutdownHandle {
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Client-side JSON-RPC failure.
+///
+/// Connection failures are kept distinct from remote RPC errors so desktop
+/// clients can show "daemon unreachable" instead of incorrectly treating a
+/// stopped daemon as "not logged in".
+#[derive(Debug)]
+pub enum RpcClientError {
+    Connect { path: PathBuf, source: io::Error },
+    Encode(serde_json::Error),
+    Write(io::Error),
+    Flush(io::Error),
+    Read(io::Error),
+    InvalidResponse(String),
+    Remote { code: i32, message: String },
+    MissingResult,
+}
+
+impl RpcClientError {
+    /// True when no daemon could be reached at the configured socket path.
+    pub fn is_daemon_unavailable(&self) -> bool {
+        matches!(self, Self::Connect { .. })
+    }
+}
+
+impl std::fmt::Display for RpcClientError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect { path, source } => {
+                write!(
+                    formatter,
+                    "daemon unavailable at {}: {source}",
+                    path.display()
+                )
+            }
+            Self::Encode(error) => write!(formatter, "encode request: {error}"),
+            Self::Write(error) => write!(formatter, "write request: {error}"),
+            Self::Flush(error) => write!(formatter, "flush request: {error}"),
+            Self::Read(error) => write!(formatter, "read response: {error}"),
+            Self::InvalidResponse(message) => {
+                write!(formatter, "invalid JSON-RPC response: {message}")
+            }
+            Self::Remote { code, message } => write!(formatter, "daemon error {code}: {message}"),
+            Self::MissingResult => write!(formatter, "JSON-RPC response has no result"),
+        }
+    }
+}
+
+impl std::error::Error for RpcClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Connect { source, .. }
+            | Self::Write(source)
+            | Self::Flush(source)
+            | Self::Read(source) => Some(source),
+            Self::Encode(source) => Some(source),
+            Self::InvalidResponse(_) | Self::Remote { .. } | Self::MissingResult => None,
+        }
     }
 }
 
@@ -317,15 +377,39 @@ fn error_response(id: Value, code: i32, message: &str) -> RpcResponse {
         }),
     }
 }
+
+/// Default daemon socket path.
+///
+/// Runtime IPC belongs in `$XDG_RUNTIME_DIR`, not in cache storage. Fall back
+/// to `$XDG_CACHE_HOME` for headless setups without a runtime directory, then
+/// to `$HOME/.cache`. Relative XDG base directories are ignored as required by
+/// the XDG Base Directory specification.
 pub fn default_socket_path() -> io::Result<PathBuf> {
-    if let Ok(cache) = std::env::var("XDG_CACHE_HOME") {
-        if !cache.is_empty() {
-            return Ok(PathBuf::from(cache).join("fbox-usb/aura-usbd.sock"));
-        }
-    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
     let home = std::env::var_os("HOME")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-    Ok(PathBuf::from(home).join(".cache/fbox-usb/aura-usbd.sock"))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    select_socket_path(runtime, cache, home)
+}
+
+fn select_socket_path(
+    runtime: Option<PathBuf>,
+    cache: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> io::Result<PathBuf> {
+    if let Some(runtime) = runtime {
+        return Ok(runtime.join("fbox-usb/aura-usbd.sock"));
+    }
+    if let Some(cache) = cache {
+        return Ok(cache.join("fbox-usb/aura-usbd.sock"));
+    }
+    let home = home.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+    Ok(home.join(".cache/fbox-usb/aura-usbd.sock"))
 }
 
 /// Owner-only JSON-RPC client used by CLI and desktop clients.
@@ -346,45 +430,58 @@ impl RpcClient {
     }
 
     /// Call one daemon method with an object `params` and return its `result` value.
-    pub fn call_params(&self, method: &str, params: Value) -> Result<Value, String> {
+    pub fn call_params(&self, method: &str, params: Value) -> Result<Value, RpcClientError> {
         self.exchange(request_object_params(1, method, params))
     }
 
     /// Call one daemon method by device index and return its `result` value.
-    pub fn call(&self, method: &str, index: Option<usize>) -> Result<Value, String> {
+    pub fn call(&self, method: &str, index: Option<usize>) -> Result<Value, RpcClientError> {
         self.exchange(request_object(1, method, index))
     }
 
+    /// Check that a daemon is listening without sending an RPC request.
+    pub fn check_connection(&self) -> Result<(), RpcClientError> {
+        UnixStream::connect(&self.socket)
+            .map(|_| ())
+            .map_err(|source| RpcClientError::Connect {
+                path: self.socket.clone(),
+                source,
+            })
+    }
+
     /// Perform one JSON-RPC round trip and extract the `result` field.
-    fn exchange(&self, request: Value) -> Result<Value, String> {
-        let mut stream = UnixStream::connect(&self.socket)
-            .map_err(|error| format!("connect {}: {error}", self.socket.display()))?;
-        let mut encoded = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+    fn exchange(&self, request: Value) -> Result<Value, RpcClientError> {
+        let mut stream =
+            UnixStream::connect(&self.socket).map_err(|source| RpcClientError::Connect {
+                path: self.socket.clone(),
+                source,
+            })?;
+        let mut encoded = serde_json::to_vec(&request).map_err(RpcClientError::Encode)?;
         encoded.push(b'\n');
-        stream
-            .write_all(&encoded)
-            .map_err(|error| format!("write request: {error}"))?;
-        stream
-            .flush()
-            .map_err(|error| format!("flush request: {error}"))?;
+        stream.write_all(&encoded).map_err(RpcClientError::Write)?;
+        stream.flush().map_err(RpcClientError::Flush)?;
 
         let mut response = String::new();
         BufReader::new(stream)
             .read_line(&mut response)
-            .map_err(|error| format!("read response: {error}"))?;
+            .map_err(RpcClientError::Read)?;
         let value: Value = serde_json::from_str(&response)
-            .map_err(|error| format!("invalid JSON-RPC response: {error}"))?;
+            .map_err(|error| RpcClientError::InvalidResponse(error.to_string()))?;
         if let Some(error) = value.get("error") {
+            let code = error.get("code").and_then(Value::as_i64).unwrap_or(0) as i32;
             let message = error
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown RPC error");
-            return Err(message.to_string());
+            return Err(RpcClientError::Remote {
+                code,
+                message: message.to_string(),
+            });
         }
         value
             .get("result")
             .cloned()
-            .ok_or_else(|| "JSON-RPC response has no result".to_string())
+            .ok_or(RpcClientError::MissingResult)
     }
 }
 
@@ -478,6 +575,7 @@ mod tests {
                 auth: AuthStatus {
                     logged_in: false,
                     user: None,
+                    host: None,
                     source: CredentialSource::None,
                     session_active: false,
                 },
@@ -501,6 +599,7 @@ mod tests {
             Ok(AuthStatus {
                 logged_in: true,
                 user: request.user,
+                host: request.host,
                 source: CredentialSource::File,
                 session_active: false,
             })
@@ -510,6 +609,7 @@ mod tests {
             Ok(AuthStatus {
                 logged_in: false,
                 user: None,
+                host: None,
                 source: CredentialSource::None,
                 session_active: false,
             })
@@ -519,10 +619,25 @@ mod tests {
             Ok(AuthStatus {
                 logged_in: false,
                 user: None,
+                host: None,
                 source: CredentialSource::None,
                 session_active: false,
             })
         }
+    }
+
+    #[test]
+    fn login_request_debug_redacts_password() {
+        let request = LoginRequest {
+            user: Some("alice".to_string()),
+            password: "s3cret".to_string(),
+            host: None,
+            save: true,
+        };
+        let debug = format!("{request:?}");
+        assert!(debug.contains("alice"));
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("s3cret"));
     }
 
     #[test]
@@ -565,6 +680,57 @@ mod tests {
         let mut reader = std::io::Cursor::new(input);
         let error = read_limited_line(&mut reader).expect_err("too long");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn runtime_socket_path_precedes_cache_and_home() {
+        let path = select_socket_path(
+            Some(PathBuf::from("/run/user/1000")),
+            Some(PathBuf::from("/cache")),
+            Some(PathBuf::from("/home/user")),
+        )
+        .expect("path");
+        assert_eq!(
+            path,
+            PathBuf::from("/run/user/1000/fbox-usb/aura-usbd.sock")
+        );
+    }
+
+    #[test]
+    fn cache_socket_path_precedes_home() {
+        let path = select_socket_path(
+            None,
+            Some(PathBuf::from("/cache")),
+            Some(PathBuf::from("/home/user")),
+        )
+        .expect("path");
+        assert_eq!(path, PathBuf::from("/cache/fbox-usb/aura-usbd.sock"));
+    }
+
+    #[test]
+    fn home_socket_path_is_final_fallback() {
+        let path = select_socket_path(None, None, Some(PathBuf::from("/home/user"))).expect("path");
+        assert_eq!(
+            path,
+            PathBuf::from("/home/user/.cache/fbox-usb/aura-usbd.sock")
+        );
+    }
+
+    #[test]
+    fn unavailable_socket_has_typed_error() {
+        let path = std::env::temp_dir().join(format!(
+            "aura-usbd-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let error = RpcClient::new(&path)
+            .check_connection()
+            .expect_err("daemon unavailable");
+        assert!(error.is_daemon_unavailable());
+        assert!(error.to_string().contains("daemon unavailable"));
     }
 
     #[test]

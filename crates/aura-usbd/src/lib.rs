@@ -9,7 +9,9 @@ pub use credentials::{
     CredentialStore, StoredCredentials,
 };
 pub use live::{AttachMode, LiveConfig, LiveService};
-pub use rpc::{default_socket_path, request_object, RpcClient, RpcServer, ShutdownHandle};
+pub use rpc::{
+    default_socket_path, request_object, RpcClient, RpcClientError, RpcServer, ShutdownHandle,
+};
 pub use service::{
     AuthStatus, CredentialSource, DaemonStatus, DeviceInfo, DeviceService, DeviceState,
     LoginRequest, ServiceError,

@@ -19,7 +19,7 @@ use usbip::server::UrbBackend;
 use usbip::wire::{oc, OpCommon, UsbDevice};
 use usbip::{AuraBackend, AuraBackendConfig, UsbIpServer};
 
-use crate::credentials::CredentialManager;
+use crate::credentials::{default_box_address, CredentialManager};
 use crate::service::{
     AuthStatus, DaemonStatus, DeviceInfo, DeviceService, DeviceState, LoginRequest, ServiceError,
 };
@@ -44,9 +44,6 @@ pub struct LiveConfig {
 }
 
 impl LiveConfig {
-    /// Load configuration from environment. Box credentials resolve
-    /// through the credential manager (owner-only file or `FBOX_USER`);
-    /// when unset the daemon starts and reports "not logged in".
     pub fn from_env() -> Result<Self, ServiceError> {
         let port = env_parse("FBOX_UPNP_PORT", 49000)?;
         let address = match std::env::var("FBOX_HOST") {
@@ -216,17 +213,33 @@ impl LiveService {
             "privileged helper did not create owner socket".to_string(),
         ))
     }
-    fn require_box_address(&self) -> Result<SocketAddr, ServiceError> {
-        self.config
-            .box_address
-            .ok_or_else(|| ServiceError::Invalid("FBOX_HOST is required".to_string()))
+    fn require_box_address(&self) -> SocketAddr {
+        if let Ok(active) = self.manager.current() {
+            if let Some(host) = active.host {
+                return host;
+            }
+        }
+        if let Some(address) = self.config.box_address {
+            return address;
+        }
+        default_box_address().expect("built-in FRITZ!Box default host is valid")
+    }
+
+    /// Effective UPnP control port: a stored override, else the configured
+    /// (`FBOX_UPNP_PORT` or 49000) value.
+    fn effective_upnp_port(&self) -> u16 {
+        self.manager
+            .current()
+            .ok()
+            .and_then(|active| active.upnp_port)
+            .unwrap_or(self.config.upnp_port)
     }
 
     fn open_backend(&self) -> Result<Arc<AuraBackend>, ServiceError> {
-        let box_address = self.require_box_address()?;
+        let box_address = self.require_box_address();
         let (user, password) = self.credentials()?;
         let mut backend_config = AuraBackendConfig::new(box_address, user, password);
-        backend_config.upnp_port = self.config.upnp_port;
+        backend_config.upnp_port = self.effective_upnp_port();
         backend_config.device_index = self.config.device_index;
         backend_config.busid = self.config.busid.clone();
         backend_config.busnum = self.config.busnum;
@@ -345,11 +358,11 @@ impl LiveService {
     }
 
     fn upnp_client(&self) -> Result<AuraUpnpClient, ServiceError> {
-        let box_address = self.require_box_address()?;
+        let box_address = self.require_box_address();
         let (user, password) = self.credentials()?;
         Ok(AuraUpnpClient::with_port(
             box_address,
-            self.config.upnp_port,
+            self.effective_upnp_port(),
             user,
             password,
         ))
@@ -367,7 +380,7 @@ impl LiveService {
     }
 
     fn toggle_aura(&self) -> Result<(), ServiceError> {
-        let box_address = self.require_box_address()?;
+        let box_address = self.require_box_address();
         let (user, password) = self.credentials()?;
         let client = AuraRestartClient::new(box_address, user, password);
         client
@@ -771,7 +784,7 @@ impl DeviceService for LiveService {
     /// Authenticate and optionally persist credentials.
     fn login(&self, request: LoginRequest) -> Result<AuthStatus, ServiceError> {
         self.manager
-            .login(request.user, request.password, request.save)
+            .login(request.user, request.password, request.host, request.save)
             .map_err(|error| ServiceError::Unavailable(error.to_string()))?;
         self.current_auth()
     }

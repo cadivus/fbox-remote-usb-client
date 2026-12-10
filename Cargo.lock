@@ -169,6 +169,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "signal-hook",
  "usbip",
 ]
 
@@ -831,6 +832,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
+name = "fbox-tray"
+version = "0.1.0"
+dependencies = [
+ "aura-usbd",
+ "crossbeam-channel",
+ "eframe",
+ "gtk",
+ "serde_json",
+ "tray-icon",
+]
+
+[[package]]
+name = "fbox-usb"
+version = "0.1.0"
+dependencies = [
+ "aura-usbd",
+ "rpassword",
+ "serde_json",
+]
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -900,27 +922,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "fbox-tray"
-version = "0.1.0"
-dependencies = [
- "aura-usbd",
- "crossbeam-channel",
- "eframe",
- "gtk",
- "serde_json",
- "tray-icon",
-]
-
-[[package]]
-name = "fbox-usb"
-version = "0.1.0"
-dependencies = [
- "aura-usbd",
- "rpassword",
- "serde_json",
 ]
 
 [[package]]
@@ -2443,6 +2444,26 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
 
 [[package]]
 name = "simd-adler32"

@@ -58,17 +58,31 @@ pub struct AuthStatus {
     /// User name only; the password is never exposed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Resolved box endpoint (non-secret); `None` when unconfigured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<std::net::SocketAddr>,
     pub source: CredentialSource,
     pub session_active: bool,
 }
-
-/// `login` request. `user` may be empty to keep the previously logged-in user;
-/// `password` is the plaintext box password (owner-only transport only).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginRequest {
     pub user: Option<String>,
     pub password: String,
+    #[serde(default)]
+    pub host: Option<std::net::SocketAddr>,
     pub save: bool,
+}
+
+impl std::fmt::Debug for LoginRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LoginRequest")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("host", &self.host)
+            .field("save", &self.save)
+            .finish()
+    }
 }
 
 /// Daemon-wide status.

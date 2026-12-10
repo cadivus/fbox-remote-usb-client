@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use aura_usbd::{default_socket_path, DeviceInfo, DeviceState, RpcClient};
+use aura_usbd::{
+    default_socket_path, AuthStatus, CredentialSource, DeviceInfo, DeviceState, RpcClient,
+    RpcClientError,
+};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
 use tray_icon::menu::{MenuEvent, MenuId, MenuItem};
@@ -27,8 +30,10 @@ enum Command {
 enum Outcome {
     List(Vec<DeviceInfo>),
     Device(DeviceInfo),
-    /// `auth_status`/`login`/`logout` response carrying the new `logged_in` flag.
-    Auth(bool),
+    /// `auth_status`/`login`/`logout` response.
+    Auth(AuthStatus),
+    /// Daemon socket exists but no daemon is listening (or socket is missing).
+    DaemonUnavailable(String),
     Error(String),
 }
 
@@ -47,8 +52,10 @@ struct TrayApp {
     busy: bool,
     exit: bool,
     next_refresh: Instant,
-    logged_in: bool,
+    auth: Option<AuthStatus>,
     auth_polled: bool,
+    daemon_unreachable: bool,
+    daemon_error: Option<String>,
     login_user: String,
     login_password: String,
 }
@@ -71,8 +78,10 @@ impl TrayApp {
             busy: false,
             exit: false,
             next_refresh: now,
-            logged_in: false,
+            auth: None,
             auth_polled: false,
+            daemon_unreachable: false,
+            daemon_error: None,
             login_user: String::new(),
             login_password: String::new(),
         }
@@ -93,11 +102,11 @@ impl TrayApp {
         let results = self.result_tx.clone();
         self.spawn(move || {
             let outcome = match client.call("auth_status", None) {
-                Ok(value) => match value["auth"]["logged_in"].as_bool() {
-                    Some(logged_in) => Outcome::Auth(logged_in),
-                    None => Outcome::Error("auth_status missing result".to_string()),
+                Ok(value) => match decode_auth_status(value) {
+                    Ok(status) => Outcome::Auth(status),
+                    Err(error) => Outcome::Error(error),
                 },
-                Err(error) => Outcome::Error(error),
+                Err(error) => rpc_outcome(error),
             };
             let _ = results.send(WorkResult { outcome });
         });
@@ -113,11 +122,11 @@ impl TrayApp {
         });
         self.spawn(move || {
             let outcome = match client.call_params("login", params) {
-                Ok(value) => match value["logged_in"].as_bool() {
-                    Some(logged_in) => Outcome::Auth(logged_in),
-                    None => Outcome::Error("login missing result".to_string()),
+                Ok(value) => match decode_auth_status(value) {
+                    Ok(status) => Outcome::Auth(status),
+                    Err(error) => Outcome::Error(error),
                 },
-                Err(error) => Outcome::Error(error),
+                Err(error) => rpc_outcome(error),
             };
             let _ = results.send(WorkResult { outcome });
         });
@@ -128,11 +137,11 @@ impl TrayApp {
         let results = self.result_tx.clone();
         self.spawn(move || {
             let outcome = match client.call("logout", None) {
-                Ok(value) => match value["logged_in"].as_bool() {
-                    Some(logged_in) => Outcome::Auth(logged_in),
-                    None => Outcome::Error("logout missing result".to_string()),
+                Ok(value) => match decode_auth_status(value) {
+                    Ok(status) => Outcome::Auth(status),
+                    Err(error) => Outcome::Error(error),
                 },
-                Err(error) => Outcome::Error(error),
+                Err(error) => rpc_outcome(error),
             };
             let _ = results.send(WorkResult { outcome });
         });
@@ -157,7 +166,7 @@ impl TrayApp {
                     Ok(device) => Outcome::Device(device),
                     Err(error) => Outcome::Error(format!("decode device: {error}")),
                 },
-                Err(error) => Outcome::Error(error),
+                Err(error) => rpc_outcome(error),
             };
             let _ = results.send(WorkResult { outcome });
         });
@@ -166,9 +175,19 @@ impl TrayApp {
     fn apply_result(&mut self, result: WorkResult) {
         self.busy = false;
         match result.outcome {
-            Outcome::List(devices) => self.devices = devices,
-            Outcome::Auth(logged_in) => self.logged_in = logged_in,
+            Outcome::List(devices) => {
+                self.devices = devices;
+                self.daemon_unreachable = false;
+                self.daemon_error = None;
+            }
+            Outcome::Auth(status) => {
+                self.auth = Some(status);
+                self.daemon_unreachable = false;
+                self.daemon_error = None;
+            }
             Outcome::Device(device) => {
+                self.daemon_unreachable = false;
+                self.daemon_error = None;
                 if let Some(existing) = self
                     .devices
                     .iter_mut()
@@ -180,7 +199,14 @@ impl TrayApp {
                 }
                 self.devices.sort_by_key(|device| device.index);
             }
-            Outcome::Error(error) => self.error = Some(error),
+            Outcome::DaemonUnavailable(error) => {
+                self.daemon_unreachable = true;
+                self.daemon_error = Some(error);
+            }
+            Outcome::Error(error) => {
+                self.daemon_unreachable = false;
+                self.error = Some(error);
+            }
         }
         self.next_refresh = Instant::now() + REFRESH_INTERVAL;
     }
@@ -211,7 +237,11 @@ impl TrayApp {
             return;
         }
         if !self.busy && Instant::now() >= self.next_refresh {
-            self.start_work("list", None);
+            if self.daemon_unreachable {
+                self.start_auth();
+            } else {
+                self.start_work("list", None);
+            }
         }
     }
 }
@@ -229,31 +259,61 @@ impl eframe::App for TrayApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("FBox Remote USB");
 
-            if !self.logged_in {
-                // Inline first-run login form.
+            if self.daemon_unreachable {
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("User:");
-                    ui.add(egui::TextEdit::singleline(&mut self.login_user));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Password:");
-                    ui.add(egui::TextEdit::singleline(&mut self.login_password).password(true));
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Login"))
-                        .clicked()
-                    {
-                        let user = self.login_user.trim().to_string();
-                        let password = std::mem::take(&mut self.login_password);
-                        if !user.is_empty() && !password.is_empty() {
-                            self.start_login(user, password, true);
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    "Daemon unreachable — credentials cannot be checked yet.",
+                );
+                if let Some(error) = &self.daemon_error {
+                    ui.label(error);
+                }
+                ui.label(format!("Socket: {}", self.client.socket_path().display()));
+                ui.label(
+                    "Start aura-usbd, then retry. Example: \
+                     systemctl --user start aura-usbd.service",
+                );
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Retry daemon"))
+                    .clicked()
+                {
+                    self.start_auth();
+                }
+            } else {
+                let logged_in = self.auth.as_ref().is_some_and(|status| status.logged_in);
+                if !logged_in {
+                    // Inline first-run login form.
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("User:");
+                        ui.add(egui::TextEdit::singleline(&mut self.login_user));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Password:");
+                        ui.add(egui::TextEdit::singleline(&mut self.login_password).password(true));
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("Login"))
+                            .clicked()
+                        {
+                            let user = self.login_user.trim().to_string();
+                            let password = std::mem::take(&mut self.login_password);
+                            if !user.is_empty() && !password.is_empty() {
+                                self.start_login(user, password, true);
+                            }
                         }
-                    }
-                    if self.busy {
-                        ui.add(egui::Spinner::new());
-                    }
-                });
-                ui.label("Credential is stored owner-only (0600) by the daemon.");
+                        if self.busy {
+                            ui.add(egui::Spinner::new());
+                        }
+                    });
+                    ui.label("Credential is stored owner-only (0600) by the daemon.");
+                } else if self
+                    .auth
+                    .as_ref()
+                    .is_some_and(|status| status.source == CredentialSource::Environment)
+                {
+                    ui.separator();
+                    ui.label("Credentials are managed by the daemon environment.");
+                }
             }
 
             ui.horizontal(|ui| {
@@ -271,7 +331,7 @@ impl eframe::App for TrayApp {
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
-            if self.devices.is_empty() && !self.busy {
+            if self.devices.is_empty() && !self.busy && !self.daemon_unreachable {
                 ui.label("No USB devices reported by FRITZ!Box.");
             }
 
@@ -344,6 +404,18 @@ fn state_label(state: DeviceState) -> &'static str {
         DeviceState::Detached => "detached",
         DeviceState::Recovering => "recovering",
         DeviceState::Failed => "failed",
+    }
+}
+
+fn decode_auth_status(value: serde_json::Value) -> Result<AuthStatus, String> {
+    serde_json::from_value(value).map_err(|error| format!("decode auth status: {error}"))
+}
+
+fn rpc_outcome(error: RpcClientError) -> Outcome {
+    if error.is_daemon_unavailable() {
+        Outcome::DaemonUnavailable(error.to_string())
+    } else {
+        Outcome::Error(error.to_string())
     }
 }
 
@@ -467,7 +539,8 @@ fn usage() -> &'static str {
     "usage: fbox-tray [--socket PATH]\n\
       \n\
      FBox Remote USB Client system tray. Daemon socket defaults to\n\
-      $XDG_CACHE_HOME/fbox-usb/aura-usbd.sock or ~/.cache/fbox-usb/aura-usbd.sock.\n"
+      $XDG_RUNTIME_DIR/fbox-usb/aura-usbd.sock, then\n\
+      $XDG_CACHE_HOME/fbox-usb/aura-usbd.sock, then ~/.cache/fbox-usb/aura-usbd.sock.\n"
 }
 
 fn parse_args(args: &[String]) -> Result<PathBuf, String> {
@@ -565,6 +638,29 @@ mod tests {
     fn default_socket_uses_daemon_location() {
         let args = parse_args(&[]).expect("socket");
         assert!(args.ends_with("fbox-usb/aura-usbd.sock"));
+    }
+
+    #[test]
+    fn auth_status_response_is_decoded_from_flat_rpc_result() {
+        let status = decode_auth_status(serde_json::json!({
+            "logged_in": true,
+            "user": "alice",
+            "source": "file",
+            "session_active": false,
+        }))
+        .expect("auth status");
+        assert!(status.logged_in);
+        assert_eq!(status.user.as_deref(), Some("alice"));
+        assert_eq!(status.source, CredentialSource::File);
+    }
+
+    #[test]
+    fn connection_failure_is_classified_as_daemon_unreachable() {
+        let error = RpcClientError::Connect {
+            path: PathBuf::from("/tmp/aura-usbd.sock"),
+            source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+        };
+        assert!(matches!(rpc_outcome(error), Outcome::DaemonUnavailable(_)));
     }
 
     #[test]

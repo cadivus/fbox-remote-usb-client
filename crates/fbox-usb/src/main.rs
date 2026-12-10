@@ -1,8 +1,12 @@
 //! Command-line client for the control RPC.
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use aura_usbd::{default_socket_path, RpcClient};
+use aura_usbd::{default_socket_path, RpcClient, RpcClientError};
+const DEFAULT_BOX_HOST: &str = "192.168.178.1";
+/// Default UPnP control port appended when a bare host (no `:port`) is given.
+const DEFAULT_UPNP_PORT: u16 = 49000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -13,6 +17,7 @@ enum Command {
     Info,
     Recover,
     Login,
+    Connect,
     Logout,
     Auth,
 }
@@ -27,6 +32,8 @@ impl Command {
             "info" => Some(Self::Info),
             "recover" => Some(Self::Recover),
             "login" => Some(Self::Login),
+            // `connect` is an interactive first-run alias for `login`.
+            "connect" => Some(Self::Connect),
             "logout" => Some(Self::Logout),
             "auth" => Some(Self::Auth),
             _ => None,
@@ -42,6 +49,7 @@ impl Command {
             Command::Info => "info",
             Command::Recover => "recover",
             Command::Login => "login",
+            Command::Connect => "login",
             Command::Logout => "logout",
             Command::Auth => "auth_status",
         }
@@ -61,7 +69,9 @@ struct Options {
     command: Command,
     index: Option<usize>,
     user: Option<String>,
+    host: Option<String>,
     save: bool,
+    password_stdin: bool,
     socket: PathBuf,
 }
 
@@ -76,7 +86,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         .ok_or_else(|| format!("unknown command {command_name:?}\n{}", usage()))?;
     let mut index = None;
     let mut user = None;
+    let mut host = None;
     let mut save = true;
+    let mut password_stdin = false;
     let mut socket = None;
     let mut position = 1;
     while position < args.len() {
@@ -95,7 +107,12 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 position += 1;
                 user = Some(args.get(position).ok_or("--user needs value")?.to_string());
             }
+            "--host" => {
+                position += 1;
+                host = Some(args.get(position).ok_or("--host needs value")?.to_string());
+            }
             "--no-save" => save = false,
+            "--password-stdin" => password_stdin = true,
             "--json" => {}
             option => return Err(format!("unknown option {option:?}\n{}", usage())),
         }
@@ -108,15 +125,17 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         command,
         index,
         user,
+        host,
         save,
+        password_stdin,
         socket: socket.unwrap_or(default_socket_path().map_err(|error| error.to_string())?),
     })
 }
 
 fn usage() -> String {
     concat!(
-        "usage: fbox-usb <list|up|down|status|info|recover|login|logout|auth>\n",
-        "          [--index N] [--socket PATH] [--user U] [--no-save]\n",
+        "usage: fbox-usb <list|up|down|status|info|recover|login|connect|logout|auth>\n",
+        "          [--index N] [--socket PATH] [--user U] [--host H] [--no-save] [--password-stdin]\n",
         "commands:\n",
         "  list      list known USB devices\n",
         "  up        claim, export, and attach device\n",
@@ -124,7 +143,8 @@ fn usage() -> String {
         "  status    show daemon, device, and auth state\n",
         "  info      show device identity and attachment details\n",
         "  recover   recover a leaked box claim and reattach device\n",
-        "  login     store or refresh the box credential (password prompted)\n",
+        "  login     bind host + credentials in one step (each prompted as needed)\n",
+        "  connect   interactive first-run alias for `login`\n",
         "  logout    drop the stored credential without tearing down a live session\n",
         "  auth      show the current credential source, hiding the password\n",
     )
@@ -162,13 +182,51 @@ fn main() -> ExitCode {
     match client.call(options.command.rpc_method(), options.index) {
         Ok(result) => print_value(&result),
         Err(error) => {
-            eprintln!("fbox-usb: {error}");
+            report_rpc_error(&error);
             ExitCode::FAILURE
         }
     }
 }
 
+/// Append the default UPnP port when a host is given without one (`ip` -> `ip:49000`).
+fn normalize_host(host: &str) -> String {
+    if host.contains(":") {
+        host.to_string()
+    } else {
+        format!("{host}:{DEFAULT_UPNP_PORT}")
+    }
+}
+fn prompt_box_host() -> Option<String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    let mut raw = String::new();
+    if std::io::stdin().lock().read_line(&mut raw).is_err() {
+        return None;
+    }
+    let trimmed = raw
+        .strip_suffix("\n")
+        .and_then(|s| s.strip_suffix("\r"))
+        .unwrap_or(&raw);
+    let value = if trimmed.trim().is_empty() {
+        DEFAULT_BOX_HOST
+    } else {
+        trimmed
+    };
+    Some(normalize_host(value))
+}
 fn handle_login(client: &RpcClient, options: &Options) -> ExitCode {
+    // Check daemon reachability before prompting for a secret. Login is an RPC
+    // operation; a stopped daemon must not look like a credential problem.
+    if let Err(error) = client.check_connection() {
+        report_rpc_error(&error);
+        return ExitCode::FAILURE;
+    }
+    let host = match &options.host {
+        Some(host) => Some(normalize_host(host)),
+        None => prompt_box_host(),
+    };
     let user = match &options.user {
         Some(user) => user.clone(),
         None => match rpassword::prompt_password("FRITZ!Box user: ") {
@@ -183,24 +241,66 @@ fn handle_login(client: &RpcClient, options: &Options) -> ExitCode {
         eprintln!("fbox-usb: a user name is required");
         return ExitCode::FAILURE;
     }
-    let password = match rpassword::prompt_password("FRITZ!Box password: ") {
-        Ok(password) => password,
-        Err(error) => {
-            eprintln!("fbox-usb: {error}");
-            return ExitCode::FAILURE;
+    let password = if options.password_stdin {
+        let mut password = String::new();
+        let read = std::io::stdin()
+            .lock()
+            .read_line(&mut password)
+            .map_err(|error| format!("read password from stdin: {error}"));
+        match read {
+            Ok(0) => {
+                eprintln!("fbox-usb: password stdin is empty");
+                return ExitCode::FAILURE;
+            }
+            Ok(_) => {
+                if password.ends_with('\n') {
+                    password.pop();
+                    if password.ends_with('\r') {
+                        password.pop();
+                    }
+                }
+                password
+            }
+            Err(error) => {
+                eprintln!("fbox-usb: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match rpassword::prompt_password("FRITZ!Box password: ") {
+            Ok(password) => password,
+            Err(error) => {
+                eprintln!("fbox-usb: {error}");
+                return ExitCode::FAILURE;
+            }
         }
     };
+    if password.is_empty() {
+        eprintln!("fbox-usb: a password is required");
+        return ExitCode::FAILURE;
+    }
     let params = serde_json::json!({
         "user": user,
         "password": password,
+          "host": host,
         "save": options.save,
     });
     match client.call_params("login", params) {
         Ok(result) => print_value(&result),
         Err(error) => {
-            eprintln!("fbox-usb: {error}");
+            report_rpc_error(&error);
             ExitCode::FAILURE
         }
+    }
+}
+
+fn report_rpc_error(error: &RpcClientError) {
+    eprintln!("fbox-usb: {error}");
+    if error.is_daemon_unavailable() {
+        eprintln!(
+            "hint: start aura-usbd (`systemctl --user start aura-usbd.service`) \
+             and ensure client and daemon use the same --socket path"
+        );
     }
 }
 
@@ -241,6 +341,19 @@ mod tests {
         let options = parse_args(&["login".to_string(), "--no-save".to_string()]).expect("options");
         assert_eq!(options.command, Command::Login);
         assert!(!options.save);
+    }
+
+    #[test]
+    fn password_stdin_flag_is_parsed() {
+        let options = parse_args(&[
+            "login".to_string(),
+            "--user".to_string(),
+            "alice".to_string(),
+            "--password-stdin".to_string(),
+        ])
+        .expect("options");
+        assert_eq!(options.command, Command::Login);
+        assert!(options.password_stdin);
     }
 
     #[test]
