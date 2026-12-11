@@ -51,6 +51,7 @@ enum Outcome {
 #[derive(Debug)]
 struct WorkResult {
     outcome: Outcome,
+    background_generation: Option<u64>,
 }
 
 struct TrayApp {
@@ -61,6 +62,8 @@ struct TrayApp {
     result_rx: Receiver<WorkResult>,
     error: Option<String>,
     busy: bool,
+    refreshing: bool,
+    operation_generation: u64,
     exit: bool,
     window_visible: bool,
     next_refresh: Instant,
@@ -92,6 +95,8 @@ impl TrayApp {
             result_rx,
             error: None,
             busy: false,
+            refreshing: false,
+            operation_generation: 0,
             exit: false,
             window_visible: true,
             next_refresh: now,
@@ -113,8 +118,34 @@ impl TrayApp {
             return;
         }
         self.busy = true;
+        self.operation_generation = self.operation_generation.wrapping_add(1);
         self.error = None;
         std::thread::spawn(closure);
+    }
+    fn start_background(&mut self, operation: impl FnOnce() -> Outcome + Send + 'static) {
+        if self.busy || self.refreshing {
+            return;
+        }
+        self.refreshing = true;
+        let generation = self.operation_generation;
+        let results = self.result_tx.clone();
+        std::thread::spawn(move || {
+            let outcome = operation();
+            let _ = results.send(WorkResult {
+                outcome,
+                background_generation: Some(generation),
+            });
+        });
+    }
+
+    fn start_background_auth(&mut self) {
+        let client = self.client.clone();
+        self.start_background(move || auth_outcome(&client));
+    }
+
+    fn start_background_refresh(&mut self) {
+        let client = self.client.clone();
+        self.start_background(move || work_outcome(&client, "list", None));
     }
 
     /// Poll `auth_status` to learn whether a credential is active.
@@ -123,7 +154,10 @@ impl TrayApp {
         let results = self.result_tx.clone();
         self.spawn(move || {
             let outcome = auth_outcome(&client);
-            let _ = results.send(WorkResult { outcome });
+            let _ = results.send(WorkResult {
+                outcome,
+                background_generation: None,
+            });
         });
     }
 
@@ -135,7 +169,10 @@ impl TrayApp {
                 Ok(()) => auth_outcome(&client),
                 Err(error) => Outcome::DaemonUnavailable(error),
             };
-            let _ = results.send(WorkResult { outcome });
+            let _ = results.send(WorkResult {
+                outcome,
+                background_generation: None,
+            });
         });
     }
 
@@ -144,7 +181,10 @@ impl TrayApp {
         self.autostart_error = None;
         self.spawn(move || {
             let outcome = Outcome::Autostart(query_daemon_autostart());
-            let _ = results.send(WorkResult { outcome });
+            let _ = results.send(WorkResult {
+                outcome,
+                background_generation: None,
+            });
         });
     }
 
@@ -153,7 +193,10 @@ impl TrayApp {
         self.autostart_error = None;
         self.spawn(move || {
             let outcome = Outcome::Autostart(set_daemon_autostart(enabled));
-            let _ = results.send(WorkResult { outcome });
+            let _ = results.send(WorkResult {
+                outcome,
+                background_generation: None,
+            });
         });
     }
 
@@ -174,7 +217,10 @@ impl TrayApp {
                 },
                 Err(error) => rpc_outcome(error),
             };
-            let _ = results.send(WorkResult { outcome });
+            let _ = results.send(WorkResult {
+                outcome,
+                background_generation: None,
+            });
         });
     }
 
@@ -189,40 +235,42 @@ impl TrayApp {
                 },
                 Err(error) => rpc_outcome(error),
             };
-            let _ = results.send(WorkResult { outcome });
+            let _ = results.send(WorkResult {
+                outcome,
+                background_generation: None,
+            });
         });
     }
 
     fn start_work(&mut self, method: &str, index: Option<usize>) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
-        self.error = None;
         let client = self.client.clone();
         let results = self.result_tx.clone();
         let method = method.to_string();
-        std::thread::spawn(move || {
-            let outcome = match client.call(&method, index) {
-                Ok(value) if method == "list" => match serde_json::from_value(value) {
-                    Ok(devices) => Outcome::List(devices),
-                    Err(error) => Outcome::Error(format!("decode device list: {error}")),
-                },
-                Ok(value) => match serde_json::from_value(value) {
-                    Ok(device) => Outcome::Device(device),
-                    Err(error) => Outcome::Error(format!("decode device: {error}")),
-                },
-                Err(error) => rpc_outcome(error),
-            };
-            let _ = results.send(WorkResult { outcome });
+        self.spawn(move || {
+            let outcome = work_outcome(&client, &method, index);
+            let _ = results.send(WorkResult {
+                outcome,
+                background_generation: None,
+            });
         });
     }
 
     fn apply_result(&mut self, result: WorkResult) {
-        self.busy = false;
+        if let Some(generation) = result.background_generation {
+            self.refreshing = false;
+            if generation != self.operation_generation {
+                self.next_refresh = Instant::now() + REFRESH_INTERVAL;
+                return;
+            }
+        } else {
+            self.busy = false;
+        }
         match result.outcome {
-            Outcome::List(devices) => {
-                self.devices = devices;
+            Outcome::List(mut devices) => {
+                devices.sort_by_key(|device| device.index);
+                if self.devices != devices {
+                    self.devices = devices;
+                }
                 self.daemon_unreachable = false;
                 self.daemon_error = None;
             }
@@ -299,16 +347,16 @@ impl TrayApp {
             self.start_auth();
             return;
         }
-        if !self.autostart_polled && !self.busy {
+        if !self.autostart_polled && !self.busy && !self.refreshing {
             self.autostart_polled = true;
             self.start_autostart_status();
             return;
         }
-        if !self.busy && Instant::now() >= self.next_refresh {
+        if !self.busy && !self.refreshing && Instant::now() >= self.next_refresh {
             if self.daemon_unreachable {
-                self.start_auth();
+                self.start_background_auth();
             } else if self.auth.as_ref().is_some_and(|a| a.logged_in) {
-                self.start_work("list", None);
+                self.start_background_refresh();
             }
         }
     }
@@ -792,6 +840,20 @@ fn auth_outcome(client: &RpcClient) -> Outcome {
     }
 }
 
+fn work_outcome(client: &RpcClient, method: &str, index: Option<usize>) -> Outcome {
+    match client.call(method, index) {
+        Ok(value) if method == "list" => match serde_json::from_value(value) {
+            Ok(devices) => Outcome::List(devices),
+            Err(error) => Outcome::Error(format!("decode device list: {error}")),
+        },
+        Ok(value) => match serde_json::from_value(value) {
+            Ok(device) => Outcome::Device(device),
+            Err(error) => Outcome::Error(format!("decode device: {error}")),
+        },
+        Err(error) => rpc_outcome(error),
+    }
+}
+
 fn run_systemctl(args: &[&str]) -> Result<std::process::Output, String> {
     std::process::Command::new("systemctl")
         .args(args)
@@ -1060,6 +1122,17 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    fn test_app() -> TrayApp {
+        let (_command_tx, command_rx) = unbounded();
+        let (result_tx, result_rx) = unbounded();
+        TrayApp::new(
+            RpcClient::new(PathBuf::from("/tmp/aura-usbd.sock")),
+            command_rx,
+            result_tx,
+            result_rx,
+        )
+    }
+
     #[test]
     fn menu_ids_map_to_daemon_commands() {
         assert!(matches!(
@@ -1134,22 +1207,57 @@ mod tests {
 
     #[test]
     fn autostart_error_preserves_daemon_unreachable_state() {
-        let (_command_tx, command_rx) = unbounded();
-        let (result_tx, result_rx) = unbounded();
-        let mut app = TrayApp::new(
-            RpcClient::new(PathBuf::from("/tmp/aura-usbd.sock")),
-            command_rx,
-            result_tx,
-            result_rx,
-        );
+        let mut app = test_app();
         app.daemon_unreachable = true;
         app.busy = true;
         app.apply_result(WorkResult {
             outcome: Outcome::Autostart(Err("systemctl failed".to_string())),
+            background_generation: None,
         });
         assert!(app.daemon_unreachable);
         assert!(!app.busy);
         assert_eq!(app.autostart_error.as_deref(), Some("systemctl failed"));
+    }
+
+    #[test]
+    fn background_work_does_not_toggle_foreground_busy() {
+        let mut app = test_app();
+        app.start_background(|| Outcome::Autostart(Ok(true)));
+        assert!(!app.busy);
+        assert!(app.refreshing);
+        let result = app
+            .result_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("background result");
+        app.apply_result(result);
+        assert!(!app.refreshing);
+        assert_eq!(app.autostart, Some(true));
+    }
+
+    #[test]
+    fn background_result_preserves_foreground_busy() {
+        let mut app = test_app();
+        app.busy = true;
+        app.refreshing = true;
+        app.apply_result(WorkResult {
+            outcome: Outcome::Autostart(Ok(true)),
+            background_generation: Some(0),
+        });
+        assert!(app.busy);
+        assert!(!app.refreshing);
+    }
+
+    #[test]
+    fn stale_background_result_is_ignored() {
+        let mut app = test_app();
+        app.operation_generation = 1;
+        app.refreshing = true;
+        app.apply_result(WorkResult {
+            outcome: Outcome::Error("stale".to_string()),
+            background_generation: Some(0),
+        });
+        assert!(app.error.is_none());
+        assert!(!app.refreshing);
     }
 
     #[test]
