@@ -114,12 +114,18 @@ impl TrayApp {
         let client = self.client.clone();
         let results = self.result_tx.clone();
         self.spawn(move || {
-            let outcome = match client.call("auth_status", None) {
-                Ok(value) => match decode_auth_status(value) {
-                    Ok(status) => Outcome::Auth(status),
-                    Err(error) => Outcome::Error(error),
-                },
-                Err(error) => rpc_outcome(error),
+            let outcome = auth_outcome(&client);
+            let _ = results.send(WorkResult { outcome });
+        });
+    }
+
+    fn start_service(&mut self) {
+        let client = self.client.clone();
+        let results = self.result_tx.clone();
+        self.spawn(move || {
+            let outcome = match start_daemon_service() {
+                Ok(()) => auth_outcome(&client),
+                Err(error) => Outcome::DaemonUnavailable(error),
             };
             let _ = results.send(WorkResult { outcome });
         });
@@ -418,25 +424,35 @@ impl eframe::App for TrayApp {
                                 .color(TEXT_MUTED),
                             );
                             ui.add_space(8.0);
-                            ui.label(RichText::new("Start the service and retry:").size(12.5));
                             ui.label(
-                                RichText::new("systemctl --user start aura-usbd.service")
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(ACCENT_BLUE),
+                                RichText::new("Start the service or retry the connection.")
+                                    .size(12.5),
                             );
                             ui.add_space(12.0);
-                            if ui
-                                .add_enabled(
-                                    !self.busy,
-                                    egui::Button::new("Retry Connection")
-                                        .min_size(egui::vec2(130.0, 30.0))
-                                        .rounding(Rounding::same(6.0)),
-                                )
-                                .clicked()
-                            {
-                                self.start_auth();
-                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new("Start Service")
+                                            .min_size(egui::vec2(110.0, 30.0))
+                                            .rounding(Rounding::same(6.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_service();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new("Retry Connection")
+                                            .min_size(egui::vec2(130.0, 30.0))
+                                            .rounding(Rounding::same(6.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_auth();
+                                }
+                            });
                         });
                         return;
                     }
@@ -706,6 +722,37 @@ fn rpc_outcome(error: RpcClientError) -> Outcome {
         Outcome::DaemonUnavailable(error.to_string())
     } else {
         Outcome::Error(error.to_string())
+    }
+}
+
+fn auth_outcome(client: &RpcClient) -> Outcome {
+    match client.call("auth_status", None) {
+        Ok(value) => match decode_auth_status(value) {
+            Ok(status) => Outcome::Auth(status),
+            Err(error) => Outcome::Error(error),
+        },
+        Err(error) => rpc_outcome(error),
+    }
+}
+
+fn start_daemon_service() -> Result<(), String> {
+    let output = std::process::Command::new("systemctl")
+        .args(["--user", "start", "aura-usbd.service"])
+        .output()
+        .map_err(|error| format!("start aura-usbd.service: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let detail = String::from_utf8_lossy(&output.stderr);
+    let detail = detail.trim();
+    if detail.is_empty() {
+        Err(format!(
+            "start aura-usbd.service failed ({})",
+            output.status
+        ))
+    } else {
+        Err(format!("start aura-usbd.service: {detail}"))
     }
 }
 
