@@ -120,7 +120,7 @@ pub struct LiveService {
     manager: Arc<CredentialManager>,
     devices: Mutex<BTreeMap<usize, LiveDevice>>,
     helper_process: Mutex<Option<Child>>,
-    recovery_lock: Mutex<()>,
+    lifecycle_lock: Mutex<()>,
     self_ref: OnceLock<Weak<LiveService>>,
 }
 
@@ -138,7 +138,7 @@ impl LiveService {
             manager: Arc::new(CredentialManager::from_env()),
             devices: Mutex::new(BTreeMap::new()),
             helper_process: Mutex::new(None),
-            recovery_lock: Mutex::new(()),
+            lifecycle_lock: Mutex::new(()),
             self_ref: OnceLock::new(),
         }
     }
@@ -179,6 +179,12 @@ impl LiveService {
             }
             AttachMode::Direct => Ok(Box::new(DirectVhciAttacher::new(0))),
         }
+    }
+
+    fn acquire_lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lifecycle_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn ensure_helper(&self) -> Result<(), ServiceError> {
@@ -499,6 +505,7 @@ impl DeviceService for LiveService {
     }
 
     fn up(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
+        let mut _guard = Some(self.acquire_lifecycle());
         if index != self.config.device_index {
             return Err(ServiceError::NotFound(format!(
                 "device index {index}; configured index is {}",
@@ -538,10 +545,12 @@ impl DeviceService for LiveService {
                     .configuration_value();
                 if let Err(error) = backend.device_start() {
                     eprintln!("aura-usbd: device restart failed: {error}");
+                    drop(_guard.take());
                     return self.recover(index);
                 }
                 if let Err(error) = backend.set_configuration(configuration) {
                     eprintln!("aura-usbd: interface re-claim failed: {error}");
+                    drop(_guard.take());
                     return self.recover(index);
                 }
                 let (attachment, server_thread) = self.attach_backend(&backend)?;
@@ -559,7 +568,10 @@ impl DeviceService for LiveService {
                 device.server_threads.push(server_thread);
                 return Ok(device.info.clone());
             }
-            NextAction::Recover => return self.recover(index),
+            NextAction::Recover => {
+                drop(_guard.take());
+                return self.recover(index);
+            }
             NextAction::Continue => {}
         }
 
@@ -615,6 +627,7 @@ impl DeviceService for LiveService {
     }
 
     fn down(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
+        let _guard = self.acquire_lifecycle();
         let mut devices = self
             .devices
             .lock()
@@ -664,10 +677,7 @@ impl DeviceService for LiveService {
     }
 
     fn recover(&self, index: usize) -> Result<DeviceInfo, ServiceError> {
-        let _recovery_guard = self
-            .recovery_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = self.acquire_lifecycle();
         if index != self.config.device_index {
             return Err(ServiceError::NotFound(format!(
                 "device index {index}; configured index is {}",
