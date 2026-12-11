@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use aura_core::recovery::{ATTEMPT_BACKOFF_SECS, MAX_TOGGLES};
-use aura_proto::fbox_restart::AuraRestartClient;
+use aura_proto::fbox_restart::{AuraRestartClient, AuraRestartError};
 use aura_proto::upnp_client::AuraUpnpClient;
 use host_export::{
     Attachment, Device, DeviceAttacher, DirectVhciAttacher, PrivHelperAttacher, UsbSpeed,
@@ -133,9 +133,13 @@ struct LiveDevice {
 
 impl LiveService {
     pub fn new(config: LiveConfig) -> Self {
+        Self::with_manager(config, Arc::new(CredentialManager::from_env()))
+    }
+
+    fn with_manager(config: LiveConfig, manager: Arc<CredentialManager>) -> Self {
         Self {
             config,
-            manager: Arc::new(CredentialManager::from_env()),
+            manager,
             devices: Mutex::new(BTreeMap::new()),
             helper_process: Mutex::new(None),
             lifecycle_lock: Mutex::new(()),
@@ -167,6 +171,48 @@ impl LiveService {
         let mut auth = self.manager.state();
         auth.session_active = self.session_active();
         Ok(auth)
+    }
+
+    fn login_with(
+        &self,
+        request: LoginRequest,
+        verify: impl FnOnce(&str, &str, SocketAddr) -> Result<(), ServiceError>,
+    ) -> Result<AuthStatus, ServiceError> {
+        let LoginRequest {
+            user,
+            password,
+            host,
+            save,
+        } = request;
+        if password.is_empty() {
+            return Err(ServiceError::Invalid(
+                "login requires a password".to_string(),
+            ));
+        }
+        let previous = self.manager.current().ok();
+        let user = user
+            .or_else(|| {
+                previous
+                    .as_ref()
+                    .map(|credentials| credentials.user.clone())
+            })
+            .ok_or_else(|| ServiceError::Invalid("login requires a user name".to_string()))?;
+        if user.trim().is_empty() {
+            return Err(ServiceError::Invalid(
+                "login requires a user name".to_string(),
+            ));
+        }
+        let host = host
+            .or_else(|| previous.as_ref().and_then(|credentials| credentials.host))
+            .or(self.config.box_address)
+            .or_else(default_box_address)
+            .expect("built-in FRITZ!Box default host is valid");
+
+        verify(&user, &password, host)?;
+        self.manager
+            .login(Some(user), password, Some(host), save)
+            .map_err(|error| ServiceError::Unavailable(error.to_string()))?;
+        self.current_auth()
     }
 
     fn attacher(&self) -> Result<Box<dyn DeviceAttacher>, ServiceError> {
@@ -791,12 +837,20 @@ impl DeviceService for LiveService {
         Ok(info)
     }
 
-    /// Authenticate and optionally persist credentials.
+    /// Verify credentials before activating or persisting them.
     fn login(&self, request: LoginRequest) -> Result<AuthStatus, ServiceError> {
-        self.manager
-            .login(request.user, request.password, request.host, request.save)
-            .map_err(|error| ServiceError::Unavailable(error.to_string()))?;
-        self.current_auth()
+        self.login_with(request, |user, password, host| {
+            AuraRestartClient::new(host, user, password)
+                .verify_credentials()
+                .map_err(|error| match error {
+                    AuraRestartError::InvalidCredentials => {
+                        ServiceError::Invalid(error.to_string())
+                    }
+                    _ => {
+                        ServiceError::Unavailable(format!("verify FRITZ!Box credentials: {error}"))
+                    }
+                })
+        })
     }
     fn logout(&self) -> Result<AuthStatus, ServiceError> {
         self.manager
@@ -885,8 +939,32 @@ pub fn helper_command(helper_path: &PathBuf, socket_path: &PathBuf) -> std::proc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::CredentialStore;
     use usbip::server::{BackendError, ExportedDevice, UrbBackend, UrbCompletion, UrbRequest};
     use usbip::wire::UsbInterface;
+
+    fn test_service(store: CredentialStore, path: PathBuf) -> LiveService {
+        let config = LiveConfig {
+            box_address: Some("192.0.2.1:49000".parse().expect("address")),
+            upnp_port: 49000,
+            device_index: 0,
+            busid: "1-1".to_string(),
+            busnum: 1,
+            devnum: 2,
+            speed: UsbSpeed::High,
+            attach_mode: AttachMode::Helper,
+        };
+        LiveService::with_manager(config, Arc::new(CredentialManager::new(store, path)))
+    }
+
+    fn login_request(user: &str, password: &str, host: &str) -> LoginRequest {
+        LoginRequest {
+            user: Some(user.to_string()),
+            password: password.to_string(),
+            host: Some(host.parse().expect("host")),
+            save: true,
+        }
+    }
 
     struct StaticBackend {
         device: UsbDevice,
@@ -903,6 +981,66 @@ mod tests {
         fn submit(&self, _request: &UrbRequest) -> Result<UrbCompletion, BackendError> {
             Ok(UrbCompletion::success(Vec::new()))
         }
+    }
+
+    #[test]
+    fn verified_login_activates_candidate() {
+        let service = test_service(CredentialStore::None, PathBuf::from("/unused"));
+        let auth = service
+            .login_with(
+                login_request("alice", "test-secret", "192.0.2.10:49000"),
+                |user, password, host| {
+                    assert_eq!(user, "alice");
+                    assert_eq!(password, "test-secret");
+                    assert_eq!(host, "192.0.2.10:49000".parse().expect("host"));
+                    Ok(())
+                },
+            )
+            .expect("login");
+        assert!(auth.logged_in);
+        assert_eq!(auth.user.as_deref(), Some("alice"));
+        assert_eq!(auth.host, Some("192.0.2.10:49000".parse().expect("host")));
+    }
+
+    #[test]
+    fn rejected_login_preserves_existing_credentials() {
+        let service = test_service(CredentialStore::None, PathBuf::from("/unused"));
+        service
+            .login_with(
+                login_request("alice", "test-secret", "192.0.2.10:49000"),
+                |_, _, _| Ok(()),
+            )
+            .expect("initial login");
+        let result = service.login_with(
+            login_request("bob", "wrong-secret", "192.0.2.11:49000"),
+            |_, _, _| Err(ServiceError::Invalid("rejected".to_string())),
+        );
+        assert!(matches!(result, Err(ServiceError::Invalid(_))));
+        let auth = service.auth_status().expect("auth");
+        assert_eq!(auth.user.as_deref(), Some("alice"));
+        assert_eq!(auth.host, Some("192.0.2.10:49000".parse().expect("host")));
+    }
+
+    #[test]
+    fn rejected_login_does_not_create_credential_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fbox-login-rejected-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = dir.join("credentials");
+        let service = test_service(CredentialStore::File, path.clone());
+        let result = service.login_with(
+            login_request("alice", "wrong-secret", "192.0.2.10:49000"),
+            |_, _, _| Err(ServiceError::Invalid("rejected".to_string())),
+        );
+        assert!(result.is_err());
+        let exists = path.exists();
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(!exists);
     }
 
     #[test]

@@ -136,8 +136,8 @@ pub trait DeviceService: Send + Sync + 'static {
     fn info(&self, index: usize) -> Result<DeviceInfo, ServiceError>;
     fn recover(&self, index: usize) -> Result<DeviceInfo, ServiceError>;
 
-    /// Authenticate and (optionally) persist credentials; re-establishes the
-    /// active source so a later logout cannot reactivate env fallback.
+    /// Verify against the box, then activate and optionally persist credentials;
+    /// a later logout cannot reactivate env fallback.
     fn login(&self, request: LoginRequest) -> Result<AuthStatus, ServiceError>;
     fn logout(&self) -> Result<AuthStatus, ServiceError>;
     /// Current login state, never including the password.

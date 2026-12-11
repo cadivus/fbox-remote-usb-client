@@ -13,6 +13,7 @@ pub const DEFAULT_ENABLE_WAIT: Duration = Duration::from_secs(20);
 pub enum AuraRestartError {
     Io(String),
     Http(u16),
+    InvalidCredentials,
     Auth(String),
     Protocol(String),
 }
@@ -22,6 +23,7 @@ impl std::fmt::Display for AuraRestartError {
         match self {
             Self::Io(message) => write!(f, "FBox web API I/O: {message}"),
             Self::Http(status) => write!(f, "FBox web API HTTP status {status}"),
+            Self::InvalidCredentials => write!(f, "FRITZ!Box rejected user name or password"),
             Self::Auth(message) => write!(f, "FBox web authentication: {message}"),
             Self::Protocol(message) => write!(f, "FBox web API protocol: {message}"),
         }
@@ -70,6 +72,9 @@ impl AuraRestartClient {
             password: password.into(),
             timeout: Duration::from_secs(15),
         }
+    }
+    pub fn verify_credentials(&self) -> Result<(), AuraRestartError> {
+        self.login().map(|_| ())
     }
     pub fn get_aura_state(&self) -> Result<String, AuraRestartError> {
         let sid = self.login()?;
@@ -120,9 +125,7 @@ impl AuraRestartClient {
         let sid = xml_tag(&body, "SID")
             .ok_or_else(|| AuraRestartError::Protocol("login response has no SID".to_string()))?;
         if sid.is_empty() || sid.chars().all(|character| character == '0') {
-            return Err(AuraRestartError::Auth(
-                "box rejected login challenge".to_string(),
-            ));
+            return Err(AuraRestartError::InvalidCredentials);
         }
         Ok(sid)
     }
@@ -380,6 +383,49 @@ mod tests {
                 .as_bytes(),
             )
             .expect("response");
+    }
+
+    fn serve_login(sid: &'static str) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("challenge");
+            let (headers, _) = read_request(&mut stream);
+            assert!(headers.starts_with("GET /login_sid.lua?version=2 "));
+            respond(
+                &mut stream,
+                "200 OK",
+                "<SessionInfo><Challenge>2$10$73616c74$10$73616c7432</Challenge><BlockTime>0</BlockTime></SessionInfo>",
+            );
+
+            let (mut stream, _) = listener.accept().expect("login");
+            let (headers, body) = read_request(&mut stream);
+            assert!(headers.starts_with("POST /login_sid.lua?version=2 "));
+            assert!(body.contains("username=test-user"));
+            let body = format!("<SessionInfo><SID>{sid}</SID></SessionInfo>");
+            respond(&mut stream, "200 OK", &body);
+        });
+        (address, server)
+    }
+
+    #[test]
+    fn credential_verification_accepts_valid_sid() {
+        let (address, server) = serve_login("0123456789abcdef");
+        AuraRestartClient::with_port(address, address.port(), "test-user", "test-password")
+            .verify_credentials()
+            .expect("valid credentials");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn credential_verification_rejects_zero_sid() {
+        let (address, server) = serve_login("0000000000000000");
+        let error =
+            AuraRestartClient::with_port(address, address.port(), "test-user", "wrong-password")
+                .verify_credentials()
+                .expect_err("invalid credentials");
+        assert!(matches!(error, AuraRestartError::InvalidCredentials));
+        server.join().expect("server");
     }
 
     #[test]
