@@ -9,7 +9,7 @@ use aura_usbd::{
 };
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke};
-use tray_icon::menu::{MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{MenuEvent, MenuId, MenuItem};
 use tray_icon::{TrayIconBuilder, TrayIconEvent};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
@@ -26,12 +26,6 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(145, 152, 165);
 
 #[derive(Debug, Clone)]
 enum Command {
-    Refresh,
-    Up(usize),
-    Down(usize),
-    Recover(usize),
-    Login,
-    Logout,
     Show,
     Quit,
 }
@@ -326,12 +320,6 @@ impl TrayApp {
 
     fn handle_command(&mut self, command: Command, ctx: &egui::Context) {
         match command {
-            Command::Refresh => self.start_work("list", None),
-            Command::Up(index) => self.start_work("up", Some(index)),
-            Command::Down(index) => self.start_work("down", Some(index)),
-            Command::Recover(index) => self.start_work("recover", Some(index)),
-            Command::Login => self.show_window(ctx),
-            Command::Logout => self.start_logout(),
             Command::Show => self.show_window(ctx),
             Command::Quit => {
                 self.exit = true;
@@ -913,13 +901,6 @@ fn set_daemon_autostart(enabled: bool) -> Result<bool, String> {
 
 fn command_for_menu(id: &MenuId) -> Command {
     match id.0.as_str() {
-        "show" => Command::Show,
-        "refresh" => Command::Refresh,
-        "connect" => Command::Up(0),
-        "disconnect" => Command::Down(0),
-        "recover" => Command::Recover(0),
-        "login" => Command::Login,
-        "logout" => Command::Logout,
         "quit" => Command::Quit,
         _ => Command::Show,
     }
@@ -967,27 +948,8 @@ fn start_tray(commands: Sender<Command>) -> Result<(), String> {
         }
         let menu = Menu::new();
         let show = MenuItem::with_id("show", "Open FBox Remote USB Client", true, None);
-        let refresh = MenuItem::with_id("refresh", "Refresh", true, None);
-        let connect = MenuItem::with_id("connect", "Connect device", true, None);
-        let disconnect = MenuItem::with_id("disconnect", "Disconnect device", true, None);
-        let recover = MenuItem::with_id("recover", "Recover claim", true, None);
-        let login = MenuItem::with_id("login", "Login", true, None);
-        let logout = MenuItem::with_id("logout", "Logout", true, None);
         let quit = MenuItem::with_id("quit", "Quit", true, None);
-
-        let items: [&dyn tray_icon::menu::IsMenuItem; 11] = [
-            &show,
-            &PredefinedMenuItem::separator(),
-            &refresh,
-            &connect,
-            &disconnect,
-            &recover,
-            &PredefinedMenuItem::separator(),
-            &login,
-            &logout,
-            &PredefinedMenuItem::separator(),
-            &quit,
-        ];
+        let items: [&dyn tray_icon::menu::IsMenuItem; 2] = [&show, &quit];
 
         for item in items {
             if let Err(error) = menu.append(item) {
@@ -1134,26 +1096,10 @@ mod tests {
     }
 
     #[test]
-    fn menu_ids_map_to_daemon_commands() {
+    fn menu_ids_map_to_open_and_quit() {
         assert!(matches!(
             command_for_menu(&MenuId::new("show")),
             Command::Show
-        ));
-        assert!(matches!(
-            command_for_menu(&MenuId::new("connect")),
-            Command::Up(0)
-        ));
-        assert!(matches!(
-            command_for_menu(&MenuId::new("disconnect")),
-            Command::Down(0)
-        ));
-        assert!(matches!(
-            command_for_menu(&MenuId::new("login")),
-            Command::Login
-        ));
-        assert!(matches!(
-            command_for_menu(&MenuId::new("logout")),
-            Command::Logout
         ));
         assert!(matches!(
             command_for_menu(&MenuId::new("quit")),
