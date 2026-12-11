@@ -15,6 +15,7 @@ use tray_icon::{TrayIconBuilder, TrayIconEvent};
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_BOX_HOST: &str = "192.168.178.1";
 const DEFAULT_UPNP_PORT: u16 = 49000;
+const DAEMON_SERVICE: &str = "aura-usbd.service";
 
 // Accent palette
 const ACCENT_GREEN: Color32 = Color32::from_rgb(0, 168, 84);
@@ -43,6 +44,7 @@ enum Outcome {
     Auth(AuthStatus),
     /// Daemon socket exists but no daemon is listening (or socket is missing).
     DaemonUnavailable(String),
+    Autostart(Result<bool, String>),
     Error(String),
 }
 
@@ -66,6 +68,9 @@ struct TrayApp {
     auth_polled: bool,
     daemon_unreachable: bool,
     daemon_error: Option<String>,
+    autostart: Option<bool>,
+    autostart_polled: bool,
+    autostart_error: Option<String>,
     login_host: String,
     login_user: String,
     login_password: String,
@@ -94,6 +99,9 @@ impl TrayApp {
             auth_polled: false,
             daemon_unreachable: false,
             daemon_error: None,
+            autostart: None,
+            autostart_polled: false,
+            autostart_error: None,
             login_host: DEFAULT_BOX_HOST.to_string(),
             login_user: String::new(),
             login_password: String::new(),
@@ -127,6 +135,24 @@ impl TrayApp {
                 Ok(()) => auth_outcome(&client),
                 Err(error) => Outcome::DaemonUnavailable(error),
             };
+            let _ = results.send(WorkResult { outcome });
+        });
+    }
+
+    fn start_autostart_status(&mut self) {
+        let results = self.result_tx.clone();
+        self.autostart_error = None;
+        self.spawn(move || {
+            let outcome = Outcome::Autostart(query_daemon_autostart());
+            let _ = results.send(WorkResult { outcome });
+        });
+    }
+
+    fn set_autostart(&mut self, enabled: bool) {
+        let results = self.result_tx.clone();
+        self.autostart_error = None;
+        self.spawn(move || {
+            let outcome = Outcome::Autostart(set_daemon_autostart(enabled));
             let _ = results.send(WorkResult { outcome });
         });
     }
@@ -226,6 +252,10 @@ impl TrayApp {
                 self.daemon_unreachable = true;
                 self.daemon_error = Some(error);
             }
+            Outcome::Autostart(result) => match result {
+                Ok(enabled) => self.autostart = Some(enabled),
+                Err(error) => self.autostart_error = Some(error),
+            },
             Outcome::Error(error) => {
                 self.daemon_unreachable = false;
                 self.error = Some(error);
@@ -267,6 +297,11 @@ impl TrayApp {
         if !self.auth_polled {
             self.auth_polled = true;
             self.start_auth();
+            return;
+        }
+        if !self.autostart_polled && !self.busy {
+            self.autostart_polled = true;
+            self.start_autostart_status();
             return;
         }
         if !self.busy && Instant::now() >= self.next_refresh {
@@ -342,6 +377,28 @@ impl eframe::App for TrayApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("⚙ Settings", |ui| {
+                            ui.set_min_width(230.0);
+                            ui.label(RichText::new("Daemon").strong());
+                            let mut enabled = self.autostart.unwrap_or(false);
+                            let response = ui.add_enabled(
+                                self.autostart.is_some() && !self.busy,
+                                egui::Checkbox::new(&mut enabled, "Start automatically on login"),
+                            );
+                            if response.changed() {
+                                self.set_autostart(enabled);
+                            }
+                            if let Some(error) = &self.autostart_error {
+                                ui.label(RichText::new(error).size(11.5).color(ACCENT_RED));
+                            } else if self.autostart.is_none() {
+                                ui.label(
+                                    RichText::new("Autostart status unavailable")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        });
+
                         // Direct Logout button in window header when logged in
                         if !self.daemon_unreachable && logged_in {
                             let is_env = self
@@ -735,25 +792,61 @@ fn auth_outcome(client: &RpcClient) -> Outcome {
     }
 }
 
-fn start_daemon_service() -> Result<(), String> {
-    let output = std::process::Command::new("systemctl")
-        .args(["--user", "start", "aura-usbd.service"])
+fn run_systemctl(args: &[&str]) -> Result<std::process::Output, String> {
+    std::process::Command::new("systemctl")
+        .args(args)
         .output()
-        .map_err(|error| format!("start aura-usbd.service: {error}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
+        .map_err(|error| format!("run systemctl: {error}"))
+}
 
-    let detail = String::from_utf8_lossy(&output.stderr);
-    let detail = detail.trim();
-    if detail.is_empty() {
-        Err(format!(
-            "start aura-usbd.service failed ({})",
-            output.status
-        ))
+fn systemctl_error(action: &str, output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim()
     } else {
-        Err(format!("start aura-usbd.service: {detail}"))
+        stderr.trim()
+    };
+    if detail.is_empty() {
+        format!("{action} failed ({})", output.status)
+    } else {
+        format!("{action}: {detail}")
     }
+}
+
+fn start_daemon_service() -> Result<(), String> {
+    let action = format!("start {DAEMON_SERVICE}");
+    let output = run_systemctl(&["--user", "start", DAEMON_SERVICE])?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(systemctl_error(&action, &output))
+    }
+}
+
+fn parse_autostart_state(state: &str) -> Option<bool> {
+    match state {
+        "enabled" | "enabled-runtime" => Some(true),
+        "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn query_daemon_autostart() -> Result<bool, String> {
+    let output = run_systemctl(&["--user", "is-enabled", DAEMON_SERVICE])?;
+    let state = String::from_utf8_lossy(&output.stdout);
+    parse_autostart_state(state.trim())
+        .ok_or_else(|| systemctl_error("query daemon autostart", &output))
+}
+
+fn set_daemon_autostart(enabled: bool) -> Result<bool, String> {
+    let operation = if enabled { "enable" } else { "disable" };
+    let action = format!("{operation} {DAEMON_SERVICE}");
+    let output = run_systemctl(&["--user", operation, DAEMON_SERVICE])?;
+    if !output.status.success() {
+        return Err(systemctl_error(&action, &output));
+    }
+    query_daemon_autostart()
 }
 
 fn command_for_menu(id: &MenuId) -> Command {
@@ -1028,6 +1121,35 @@ mod tests {
             source: std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
         };
         assert!(matches!(rpc_outcome(error), Outcome::DaemonUnavailable(_)));
+    }
+
+    #[test]
+    fn autostart_states_are_decoded() {
+        assert_eq!(parse_autostart_state("enabled"), Some(true));
+        assert_eq!(parse_autostart_state("enabled-runtime"), Some(true));
+        assert_eq!(parse_autostart_state("disabled"), Some(false));
+        assert_eq!(parse_autostart_state("masked"), None);
+        assert_eq!(parse_autostart_state("not-found"), None);
+    }
+
+    #[test]
+    fn autostart_error_preserves_daemon_unreachable_state() {
+        let (_command_tx, command_rx) = unbounded();
+        let (result_tx, result_rx) = unbounded();
+        let mut app = TrayApp::new(
+            RpcClient::new(PathBuf::from("/tmp/aura-usbd.sock")),
+            command_rx,
+            result_tx,
+            result_rx,
+        );
+        app.daemon_unreachable = true;
+        app.busy = true;
+        app.apply_result(WorkResult {
+            outcome: Outcome::Autostart(Err("systemctl failed".to_string())),
+        });
+        assert!(app.daemon_unreachable);
+        assert!(!app.busy);
+        assert_eq!(app.autostart_error.as_deref(), Some("systemctl failed"));
     }
 
     #[test]
